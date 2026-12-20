@@ -2360,7 +2360,11 @@ fn spawn_native_save_file_picker(
                             doc_id,
                             path: PathBuf::from(chosen),
                         });
+                    } else {
+                        let _ = proxy.send_event(AppUserEvent::DialogCancelled);
                     }
+                } else {
+                    let _ = proxy.send_event(AppUserEvent::DialogCancelled);
                 }
                 return;
             }
@@ -2384,7 +2388,11 @@ fn spawn_native_save_file_picker(
                             doc_id,
                             path: PathBuf::from(chosen),
                         });
+                    } else {
+                        let _ = proxy.send_event(AppUserEvent::DialogCancelled);
                     }
+                } else {
+                    let _ = proxy.send_event(AppUserEvent::DialogCancelled);
                 }
                 return;
             }
