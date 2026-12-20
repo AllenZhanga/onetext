@@ -451,6 +451,13 @@ impl FileTree {
         now_expanded
     }
 
+    /// Refreshes the visible tree & invalidates the fuzzy-finder index after an external write/save-as.
+    pub fn notify_external_write(&mut self, target: &Path) {
+        self.files_index_dirty = true;
+        self.refresh();
+        self.reveal_path(target);
+    }
+
     /// Expands ancestor folders inside whichever mounted project contains `target`.
     pub fn reveal_path(&mut self, target: &Path) {
         let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());

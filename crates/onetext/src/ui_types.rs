@@ -144,6 +144,7 @@ pub enum UiAction {
     EditorPaste,
     EditorSelectAll,
     EditorSave,
+    EditorSaveAs,
     ZoomDelta(i32),
     ZoomReset,
     QuitApp,

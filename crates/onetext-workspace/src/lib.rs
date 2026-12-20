@@ -102,6 +102,11 @@ pub enum WorkspaceModal {
         base_dir: PathBuf,
         input: String,
     },
+    SaveAs {
+        doc_id: DocId,
+        base_dir: PathBuf,
+        input: String,
+    },
     NewFolder {
         base_dir: PathBuf,
         input: String,
@@ -728,6 +733,100 @@ impl Workspace {
         }
     }
 
+    /// Computes `(default_directory, suggested_filename)` when saving `doc_id` for the first time or via Save As.
+    pub fn default_save_target_for_doc(&self, doc_id: DocId) -> (PathBuf, String) {
+        if let Some(doc) = self.doc(doc_id) {
+            if let Some(ref fp) = doc.file_path {
+                let dir = fp
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .or_else(|| self.file_tree.active_target_dir())
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(std::env::temp_dir);
+                let name = fp
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&doc.title)
+                    .to_string();
+                return (dir, name);
+            }
+            let dir = self
+                .file_tree
+                .active_target_dir()
+                .or_else(|| std::env::current_dir().ok())
+                .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
+                .unwrap_or_else(std::env::temp_dir);
+            return (dir, doc.title.clone());
+        }
+        let fallback_dir = self
+            .file_tree
+            .active_target_dir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(std::env::temp_dir);
+        (fallback_dir, "untitled.md".into())
+    }
+
+    /// Opens the in-app Save-As prompt pre-filled with `doc_id`'s title (preserves 100% of buffer content!).
+    pub fn prompt_save_as(&mut self, doc_id: DocId) {
+        if !self.doc(doc_id).is_some_and(Document::is_text_editable) {
+            return;
+        }
+        let (base_dir, suggested_name) = self.default_save_target_for_doc(doc_id);
+        self.modal = WorkspaceModal::SaveAs {
+            doc_id,
+            base_dir,
+            input: suggested_name,
+        };
+    }
+
+    /// Saves `doc_id`'s existing text buffer to `dst_path`, binds the tab in-place to `dst_path`,
+    /// refreshes any mounted project tree, and deduplicates tabs if `dst_path` was already open elsewhere.
+    pub fn save_doc_as(&mut self, doc_id: DocId, dst_path: PathBuf) -> Result<PathBuf, String> {
+        let saved_path = {
+            let Some(doc) = self.doc_mut(doc_id) else {
+                return Err("目标标签页不存在".into());
+            };
+            if !doc.is_text_editable() {
+                return Err("当前视图不是可保存的文本文档".into());
+            }
+            doc.save_as(dst_path)
+                .map_err(|e| format!("无法写入文件: {e}"))?
+        };
+
+        // If another tab was already open for `saved_path`, merge panes onto `doc_id` so no duplicate tab remains
+        let duplicate_ids: Vec<DocId> = self
+            .documents
+            .iter()
+            .filter(|d| {
+                d.id != doc_id
+                    && d.file_path.as_ref().is_some_and(|p| {
+                        fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == saved_path
+                    })
+            })
+            .map(|d| d.id)
+            .collect();
+        for dup_id in duplicate_ids {
+            for pane in &mut self.panes {
+                if pane.doc_id == dup_id {
+                    pane.doc_id = doc_id;
+                }
+            }
+            self.tabs.retain(|&t| t != dup_id);
+            self.documents.retain(|d| d.id != dup_id);
+        }
+
+        self.file_tree.notify_external_write(&saved_path);
+        self.sync_markdown_split_panes();
+        self.persist_now();
+
+        let file_label = saved_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("文件");
+        self.status_notice = Some(format!("已保存: {file_label}"));
+        Ok(saved_path)
+    }
+
     pub fn prompt_new_file_in(&mut self, base_dir: PathBuf) {
         self.sidebar_visible = true;
         self.docks.active_left_panel = "onetext.explorer".into();
@@ -879,6 +978,25 @@ impl Workspace {
                     }
                     Err(e) => {
                         self.status_notice = Some(format!("新建文件失败: {e}"));
+                    }
+                }
+            }
+            WorkspaceModal::SaveAs {
+                doc_id,
+                base_dir,
+                input,
+            } => {
+                let trimmed = input.trim();
+                if trimmed.is_empty() {
+                    self.status_notice = Some("保存失败: 文件名不能为空".into());
+                } else {
+                    let dst = if Path::new(trimmed).is_absolute() {
+                        PathBuf::from(trimmed)
+                    } else {
+                        base_dir.join(trimmed)
+                    };
+                    if let Err(e) = self.save_doc_as(doc_id, dst) {
+                        self.status_notice = Some(format!("保存失败: {e}"));
                     }
                 }
             }
@@ -1463,6 +1581,58 @@ icon = "terminal"
             ws2.select_left_activity("maven.lifecycle");
             assert!(ws2.sidebar_visible);
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn untitled_tab_ctrl_s_save_as_preserves_typed_content_and_updates_tab_in_place() {
+        let tmp = std::env::temp_dir().join(format!(
+            "onetext_untitled_save_as_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let proj = tmp.join("notes-proj");
+        let cfg = tmp.join("cfg");
+        fs::create_dir_all(&proj).unwrap();
+
+        let mut ws = Workspace::bootstrap(Some(&proj), Some(&cfg));
+        assert_eq!(ws.tabs.len(), 1); // WELCOME.md
+
+        // 1. User clicks `+` (or presses `Ctrl+N`) -> new untitled tab `untitled-2.md`
+        let untitled_id = ws.create_untitled_tab();
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active_doc_id(), untitled_id);
+
+        let typed_text = "# 新建未命名笔记\n\n这是点击 + 号新建后输入的内容，按 Ctrl+S 保存绝不能变空！\n";
+        ws.active_doc_mut().unwrap().insert_text(typed_text);
+        assert!(ws.active_doc().unwrap().dirty);
+        assert!(ws.active_doc().unwrap().file_path.is_none());
+
+        // 2. User presses `Ctrl+S` -> SaveAs flow writes `typed_text` to `meeting.md` and binds the SAME tab!
+        ws.prompt_save_as(untitled_id);
+        if let WorkspaceModal::SaveAs { ref mut input, .. } = ws.modal {
+            assert!(input.starts_with("untitled-"));
+            *input = "meeting.md".into();
+        } else {
+            panic!("Expected WorkspaceModal::SaveAs");
+        }
+        ws.submit_active_modal();
+
+        // 3. Verify: NO extra empty tab was created, file on disk has FULL typed text, and tab updated in-place!
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active_doc_id(), untitled_id);
+        let active = ws.active_doc().unwrap();
+        assert_eq!(active.title, "meeting.md");
+        assert!(!active.dirty);
+        let saved_path = active.file_path.clone().expect("file_path bound");
+        assert_eq!(fs::read_to_string(&saved_path).unwrap(), typed_text);
+        assert!(ws.file_tree.entries().iter().any(|e| e.name == "meeting.md"));
+
+        // 4. Subsequent edit + `save_to_disk()` (`Ctrl+S` on named file) saves directly!
+        ws.active_doc_mut().unwrap().insert_text("追加第二段\n");
+        assert!(ws.active_doc_mut().unwrap().save_to_disk().unwrap());
+        assert!(fs::read_to_string(&saved_path).unwrap().contains("追加第二段"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

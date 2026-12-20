@@ -233,14 +233,14 @@ fn build_app_category_items(ws: &Workspace, cat: AppMenuCategory) -> Vec<MenuIte
             MenuItemSpec::Command {
                 icon: Some(VectorIcon::Plus),
                 label: "新建空白文档".into(),
-                shortcut: "Ctrl+T",
+                shortcut: "Ctrl+N",
                 danger: false,
                 action: UiAction::NewUntitledTab,
             },
             MenuItemSpec::Command {
                 icon: Some(VectorIcon::NewFile),
                 label: "在项目中新建文件...".into(),
-                shortcut: "Ctrl+N",
+                shortcut: "Ctrl+Alt+N",
                 danger: false,
                 action: UiAction::PromptNewFile,
             },
@@ -275,10 +275,17 @@ fn build_app_category_items(ws: &Workspace, cat: AppMenuCategory) -> Vec<MenuIte
             },
             MenuItemSpec::Command {
                 icon: None,
-                label: "保存当前文件".into(),
+                label: "保存".into(),
                 shortcut: "Ctrl+S",
                 danger: false,
                 action: UiAction::EditorSave,
+            },
+            MenuItemSpec::Command {
+                icon: None,
+                label: "另存为...".into(),
+                shortcut: "Ctrl+Shift+S",
+                danger: false,
+                action: UiAction::EditorSaveAs,
             },
             MenuItemSpec::Divider,
             MenuItemSpec::Command {
@@ -556,7 +563,7 @@ fn build_context_menu_items(ws: &Workspace, target: &ContextTarget) -> Vec<MenuI
             MenuItemSpec::Command {
                 icon: Some(VectorIcon::NewFile),
                 label: "在项目中新建文件...".into(),
-                shortcut: "Ctrl+N",
+                shortcut: "Ctrl+Alt+N",
                 danger: false,
                 action: UiAction::NewFileIn(path.clone()),
             },
@@ -610,7 +617,7 @@ fn build_context_menu_items(ws: &Workspace, target: &ContextTarget) -> Vec<MenuI
             MenuItemSpec::Command {
                 icon: Some(VectorIcon::NewFile),
                 label: "新建空白标签页".into(),
-                shortcut: "Ctrl+T",
+                shortcut: "Ctrl+N",
                 danger: false,
                 action: UiAction::NewUntitledTab,
             },
@@ -672,7 +679,7 @@ fn build_context_menu_items(ws: &Workspace, target: &ContextTarget) -> Vec<MenuI
                 MenuItemSpec::Command {
                     icon: Some(VectorIcon::Plus),
                     label: "新建空白标签页".into(),
-                    shortcut: "Ctrl+T",
+                    shortcut: "Ctrl+N",
                     danger: false,
                     action: UiAction::NewUntitledTab,
                 },
@@ -1509,11 +1516,23 @@ pub fn render_active_modal(
         return;
     }
 
-    // Single-line Folder CRUD Input / Confirmation Modals
+    // Single-line Folder CRUD & SaveAs Input / Confirmation Modals
+    let is_save_as = matches!(ws.modal, WorkspaceModal::SaveAs { .. });
     let (icon, title, body, is_danger) = match &ws.modal {
         WorkspaceModal::NewFile { base_dir, input } => (
             VectorIcon::NewFile,
             format!("新建文件 (位于 {}) — Enter 确认 / Esc 取消", short_dir(base_dir)),
+            format!("{input}▏"),
+            false,
+        ),
+        WorkspaceModal::SaveAs {
+            base_dir, input, ..
+        } => (
+            VectorIcon::Edit,
+            format!(
+                "保存当前文档 (目录: {}) — Enter 保存正文 / Esc 取消",
+                short_dir(base_dir)
+            ),
             format!("{input}▏"),
             false,
         ),
@@ -1568,6 +1587,25 @@ pub fn render_active_modal(
             theme.accent
         },
     );
+    let mut title_max_x = mx + mw - 14.0;
+    if is_save_as {
+        title_max_x = draw_pill_button(
+            overlay,
+            shaper,
+            theme,
+            ui_style,
+            mx + mw - 12.0,
+            my + 8.0,
+            24.0,
+            "系统弹窗...",
+            false,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::EditorSaveAs,
+            hit_regions,
+        ) - 8.0;
+    }
+
     shaper.shape_styled(
         &title,
         ui_bold,
@@ -1575,7 +1613,7 @@ pub fn render_active_modal(
         my + 6.0,
         28.0,
         mx + 32.0,
-        mx + mw - 14.0,
+        title_max_x,
         TAB_SPACES,
         if is_danger {
             theme.danger

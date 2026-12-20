@@ -1332,14 +1332,28 @@ impl Document {
         Ok(true)
     }
 
-    pub fn save_as(&mut self, path: PathBuf) -> io::Result<()> {
-        let new_lang = LanguageId::from_path(&path);
-        self.title = path
+    pub fn save_as(&mut self, path: PathBuf) -> io::Result<PathBuf> {
+        if self.is_markdown() {
+            let _ = self.format_table_at_cursor();
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        // Atomically write the current buffer contents FIRST so failed I/O never corrupts tab state!
+        write_rope_atomic(&path, &self.buffer.snapshot())?;
+        let saved_path = fs::canonicalize(&path).unwrap_or(path);
+
+        let new_lang = LanguageId::from_path(&saved_path);
+        self.title = saved_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("document")
             .to_string();
-        self.file_path = Some(path);
+        self.file_path = Some(saved_path.clone());
+        self.dirty = false;
+
         let snap = self.buffer.snapshot();
         self.syntax
             .set_language(new_lang, snap.rope(), snap.version() + 1);
@@ -1348,8 +1362,7 @@ impl Document {
         } else {
             self.markdown = None;
         }
-        let _ = self.save_to_disk()?;
-        Ok(())
+        Ok(saved_path)
     }
 }
 

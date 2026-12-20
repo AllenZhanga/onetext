@@ -26,7 +26,7 @@ use onetext_markdown::{
     InlineStyle, MdBlockKind, parse_inline_runs, quote_content_start_in_line,
 };
 use onetext_rope::Point;
-use onetext_workspace::{TAB_SPACES, Workspace, WorkspaceModal, default_config_dir};
+use onetext_workspace::{DocId, TAB_SPACES, Workspace, WorkspaceModal, default_config_dir};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -102,6 +102,8 @@ struct ParallelBootPayload {
 enum AppUserEvent {
     FolderPicked(PathBuf),
     FallbackInAppFolderBrowser,
+    SavePathPicked { doc_id: DocId, path: PathBuf },
+    FallbackInAppSaveAs(DocId),
 }
 
 struct BlockDragSession {
@@ -422,6 +424,53 @@ impl OneTextApp {
         self.note_user_activity();
     }
 
+    /// Saves the active document in-place if it already has a path on disk (`force_save_as == false`),
+    /// or launches the OS Save-File dialog (with seamless in-app `WorkspaceModal::SaveAs` fallback)
+    /// preserving 100% of the untitled document's buffer content!
+    fn trigger_save_doc(&mut self, force_save_as: bool) {
+        let Some(ref mut ws) = self.workspace else {
+            return;
+        };
+        let doc_id = ws.active_doc_id();
+        let Some((editable, has_path)) = ws
+            .doc(doc_id)
+            .map(|d| (d.is_text_editable(), d.file_path.is_some()))
+        else {
+            return;
+        };
+        if !editable {
+            return;
+        }
+
+        if !force_save_as && has_path {
+            if let Some(doc) = ws.doc_mut(doc_id) {
+                match doc.save_to_disk() {
+                    Ok(_) => {
+                        let title = doc.title.clone();
+                        ws.status_notice = Some(format!("已保存: {title}"));
+                        ws.persist_now();
+                    }
+                    Err(e) => {
+                        ws.status_notice = Some(format!("保存失败: {e}"));
+                    }
+                }
+            }
+            self.note_user_activity();
+            return;
+        }
+
+        let (base_dir, suggested_name) = ws.default_save_target_for_doc(doc_id);
+        ws.modal = WorkspaceModal::None;
+        ws.status_notice = Some("正在打开系统保存文件窗口...".into());
+        spawn_native_save_file_picker(
+            self.event_proxy.clone(),
+            doc_id,
+            base_dir,
+            suggested_name,
+        );
+        self.note_user_activity();
+    }
+
     fn dispatch_ui_action(&mut self, action: UiAction) {
         // Handle menu hover / toggle actions first without closing the cascading menu
         match action {
@@ -647,19 +696,12 @@ impl OneTextApp {
                 }
             }
             UiAction::EditorSave => {
-                let needs_path = ws
-                    .active_doc()
-                    .is_some_and(|d| d.is_text_editable() && d.file_path.is_none());
-                if needs_path {
-                    ws.prompt_new_file();
-                } else if let Some(doc) = ws.active_doc_mut()
-                    && doc.is_text_editable()
-                {
-                    match doc.save_to_disk() {
-                        Ok(_) => ws.status_notice = Some("已保存".into()),
-                        Err(e) => ws.status_notice = Some(format!("保存失败: {e}")),
-                    }
-                }
+                self.trigger_save_doc(false);
+                return;
+            }
+            UiAction::EditorSaveAs => {
+                self.trigger_save_doc(true);
+                return;
             }
             UiAction::ZoomDelta(dir) => {
                 let img_zoomed = ws.active_doc_mut().is_some_and(|d| {
@@ -1007,6 +1049,7 @@ impl OneTextApp {
                         query.pop();
                     }
                     WorkspaceModal::NewFile { input, .. }
+                    | WorkspaceModal::SaveAs { input, .. }
                     | WorkspaceModal::NewFolder { input, .. }
                     | WorkspaceModal::RenameEntry { input, .. } => {
                         input.pop();
@@ -1043,6 +1086,7 @@ impl OneTextApp {
                         live_search = Some(query.clone());
                     }
                     WorkspaceModal::NewFile { input, .. }
+                    | WorkspaceModal::SaveAs { input, .. }
                     | WorkspaceModal::NewFolder { input, .. }
                     | WorkspaceModal::RenameEntry { input, .. } => {
                         input.push_str(&clean);
@@ -1078,6 +1122,22 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
             AppUserEvent::FallbackInAppFolderBrowser => {
                 if let Some(ref mut ws) = self.workspace {
                     ws.prompt_open_folder();
+                }
+                self.note_user_activity();
+            }
+            AppUserEvent::SavePathPicked { doc_id, path } => {
+                if let Some(ref mut ws) = self.workspace {
+                    ws.modal = WorkspaceModal::None;
+                    if let Err(e) = ws.save_doc_as(doc_id, path) {
+                        ws.status_notice = Some(format!("保存失败: {e}"));
+                    }
+                }
+                self.update_window_title();
+                self.note_user_activity();
+            }
+            AppUserEvent::FallbackInAppSaveAs(doc_id) => {
+                if let Some(ref mut ws) = self.workspace {
+                    ws.prompt_save_as(doc_id);
                 }
                 self.note_user_activity();
             }
@@ -1216,6 +1276,7 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                                     live_search = Some(query.clone());
                                 }
                                 WorkspaceModal::NewFile { input, .. }
+                                | WorkspaceModal::SaveAs { input, .. }
                                 | WorkspaceModal::NewFolder { input, .. }
                                 | WorkspaceModal::RenameEntry { input, .. } => {
                                     input.push_str(&text);
@@ -1568,8 +1629,11 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                                 if let Some(ref mut ws) = self.workspace {
                                     if shift {
                                         ws.prompt_new_folder();
-                                    } else {
+                                    } else if alt {
                                         ws.prompt_new_file();
+                                    } else {
+                                        ws.create_untitled_tab();
+                                        self.update_window_title();
                                     }
                                 }
                             }
@@ -1597,20 +1661,8 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                                 }
                             }
                             "s" | "S" => {
-                                if let Some(ref mut ws) = self.workspace {
-                                    let needs_path =
-                                        ws.active_doc().is_some_and(|d| d.file_path.is_none());
-                                    if needs_path {
-                                        ws.prompt_new_file();
-                                    } else if let Some(doc) = ws.active_doc_mut() {
-                                        match doc.save_to_disk() {
-                                            Ok(_) => ws.status_notice = Some("已保存".into()),
-                                            Err(e) => {
-                                                ws.status_notice = Some(format!("保存失败: {e}"))
-                                            }
-                                        }
-                                    }
-                                }
+                                self.trigger_save_doc(shift);
+                                return;
                             }
                             "=" | "+" => {
                                 let img_zoomed = self
@@ -2218,6 +2270,109 @@ fn spawn_native_folder_picker(
         let _ = start_dir;
         // Fallback to built-in 120Hz GPU Interactive Folder Browser Modal
         let _ = proxy.send_event(AppUserEvent::FallbackInAppFolderBrowser);
+    });
+}
+
+fn spawn_native_save_file_picker(
+    proxy: EventLoopProxy<AppUserEvent>,
+    doc_id: DocId,
+    base_dir: PathBuf,
+    suggested_name: String,
+) {
+    std::thread::spawn(move || {
+        use std::process::Command;
+
+        let default_full = base_dir.join(&suggested_name);
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut zenity_cmd = Command::new("zenity");
+            zenity_cmd
+                .arg("--file-selection")
+                .arg("--save")
+                .arg("--title=保存文件 — OneText")
+                .arg(format!("--filename={}", default_full.display()));
+            if let Ok(output) = zenity_cmd.output() {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !chosen.is_empty() {
+                        let _ = proxy.send_event(AppUserEvent::SavePathPicked {
+                            doc_id,
+                            path: PathBuf::from(chosen),
+                        });
+                    }
+                }
+                return;
+            }
+
+            let mut kdialog_cmd = Command::new("kdialog");
+            kdialog_cmd.arg("--getsavefilename").arg(&default_full);
+            if let Ok(output) = kdialog_cmd.output() {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !chosen.is_empty() {
+                        let _ = proxy.send_event(AppUserEvent::SavePathPicked {
+                            doc_id,
+                            path: PathBuf::from(chosen),
+                        });
+                    }
+                }
+                return;
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let escaped_name = suggested_name.replace('"', "\\\"");
+            let escaped_dir = base_dir.to_string_lossy().replace('"', "\\\"");
+            let apple_script = format!(
+                "POSIX path of (choose file name with prompt \"保存文件 — OneText\" default name \"{escaped_name}\" default location POSIX file \"{escaped_dir}\")"
+            );
+            if let Ok(output) = Command::new("osascript")
+                .arg("-e")
+                .arg(apple_script)
+                .output()
+            {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !chosen.is_empty() {
+                        let _ = proxy.send_event(AppUserEvent::SavePathPicked {
+                            doc_id,
+                            path: PathBuf::from(chosen),
+                        });
+                    }
+                }
+                return;
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let escaped_dir = base_dir.to_string_lossy().replace('\'', "''");
+            let escaped_name = suggested_name.replace('\'', "''");
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.SaveFileDialog; $f.InitialDirectory = '{escaped_dir}'; $f.FileName = '{escaped_name}'; if ($f.ShowDialog() -eq 'OK') {{ Write-Output $f.FileName }}"
+            );
+            if let Ok(output) = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &script])
+                .output()
+            {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !chosen.is_empty() {
+                        let _ = proxy.send_event(AppUserEvent::SavePathPicked {
+                            doc_id,
+                            path: PathBuf::from(chosen),
+                        });
+                    }
+                }
+                return;
+            }
+        }
+
+        let _ = default_full;
+        // Seamless fallback to built-in 120Hz GPU Save-As Modal (`WorkspaceModal::SaveAs`)
+        let _ = proxy.send_event(AppUserEvent::FallbackInAppSaveAs(doc_id));
     });
 }
 
