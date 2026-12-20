@@ -16,7 +16,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::clipboard::ClipboardHub;
 use crate::file_inspect::{FileOpenDisposition, inspect_file_for_open};
 
-/// Multi-modal presentation state for an open tab: editable text/code, GPU image preview, or binary/large-file guard.
+/// Multi-modal presentation state for an open tab: editable text/code, GPU image preview, binary guard, or Marketplace Plugin Detail page.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum DocumentViewKind {
     #[default]
@@ -31,6 +31,9 @@ pub enum DocumentViewKind {
         kind_label: String,
         reason: String,
         file_size_bytes: u64,
+    },
+    PluginDetail {
+        plugin_id: String,
     },
 }
 
@@ -143,6 +146,17 @@ impl Document {
     pub fn new_untitled(id: DocId, title: impl Into<String>, initial_text: &str, lang: LanguageId) -> Self {
         let buffer = Buffer::from_str(1, initial_text);
         Self::from_parts(id, buffer, None, title.into(), lang, DocumentViewKind::TextEditor)
+    }
+
+    pub fn new_plugin_detail(id: DocId, plugin_id: String, title: String) -> Self {
+        Self::from_parts(
+            id,
+            Buffer::new(1),
+            None,
+            title,
+            LanguageId::PlainText,
+            DocumentViewKind::PluginDetail { plugin_id },
+        )
     }
 
     pub fn open_file(id: DocId, path: PathBuf) -> io::Result<Self> {

@@ -248,12 +248,24 @@ impl WorkspaceSceneBuilder {
             let scroll_x = ws.panes[pane_idx].scroll_x_px;
             let dm = ws.panes[pane_idx].display_map.clone();
 
-            let Some(doc) = ws.doc_mut(doc_id) else {
-                continue;
-            };
+            let special_view = ws.doc(doc_id).and_then(|d| {
+                (!d.is_text_editable()).then(|| {
+                    let plug_opt = match &d.view_kind {
+                        onetext_workspace::DocumentViewKind::PluginDetail { plugin_id } => {
+                            ws.extensions.marketplace_by_id(plugin_id).cloned()
+                        }
+                        _ => None,
+                    };
+                    (
+                        d.title.clone(),
+                        d.file_path.clone(),
+                        d.view_kind.clone(),
+                        plug_opt,
+                    )
+                })
+            });
 
-            let is_editable = doc.is_text_editable();
-            if !is_editable {
+            if let Some((title_clone, path_clone, vk_clone, plug_opt)) = special_view {
                 out.panes.push(PaneLayout {
                     pane_idx,
                     rect: pane_rect,
@@ -262,14 +274,14 @@ impl WorkspaceSceneBuilder {
                     live_markdown: false,
                     is_text_editor: false,
                 });
-                let title_clone = doc.title.clone();
-                let path_clone = doc.file_path.clone();
-                let vk_clone = doc.view_kind.clone();
+                let term_env_clone = ws.terminal.env.clone();
                 render_special_document_view(
                     doc_id,
                     &title_clone,
                     path_clone.as_deref(),
                     &vk_clone,
+                    plug_opt.as_ref(),
+                    &term_env_clone,
                     pane_rect,
                     &theme,
                     renderer,
@@ -284,6 +296,10 @@ impl WorkspaceSceneBuilder {
                 );
                 continue;
             }
+
+            let Some(doc) = ws.doc_mut(doc_id) else {
+                continue;
+            };
 
             let snap = doc.snapshot();
             let total_lines = snap.line_count();

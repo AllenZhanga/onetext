@@ -1,11 +1,16 @@
 //! Non-text Document Views:
 //! 1. Native 120Hz GPU Image Preview Viewer (`PNG` / `JPEG` / `WebP` / `GIF` / `BMP` / `ICO`).
 //! 2. Friendly Unsupported / Binary / Oversized File Protection Card.
+//! 3. VS Code-style Extension Marketplace Detail Page (`DocumentViewKind::PluginDetail`).
 
 use std::path::Path;
 
-use onetext_gpu::{GpuRenderer, ImageDraw, ImageInstance, QuadInstance, RenderLayer, Rgba, TextShaper, TextStyle};
-use onetext_workspace::{DocId, DocumentViewKind, TAB_SPACES, format_file_size};
+use onetext_gpu::{
+    GpuRenderer, ImageDraw, ImageInstance, QuadInstance, RenderLayer, Rgba, TextShaper, TextStyle,
+};
+use onetext_workspace::{
+    DetectedTerminalEnv, DocId, DocumentViewKind, MarketplacePlugin, TAB_SPACES, format_file_size,
+};
 
 use crate::icons::{VectorIcon, draw_icon};
 use crate::theme::Theme;
@@ -17,6 +22,8 @@ pub fn render_special_document_view(
     title: &str,
     file_path: Option<&Path>,
     view_kind: &DocumentViewKind,
+    plugin_detail_opt: Option<&MarketplacePlugin>,
+    term_env: &DetectedTerminalEnv,
     pane_rect: Rect,
     theme: &Theme,
     renderer: &mut GpuRenderer,
@@ -67,6 +74,24 @@ pub fn render_special_document_view(
                 kind_label,
                 reason,
                 *file_size_bytes,
+                pane_rect,
+                theme,
+                shaper,
+                ui_style,
+                ui_bold,
+                base_lh,
+                mouse_x,
+                mouse_y,
+                layer,
+                hit_regions,
+            );
+        }
+        DocumentViewKind::PluginDetail { plugin_id } => {
+            render_plugin_detail_page(
+                doc_id,
+                plugin_id,
+                plugin_detail_opt,
+                term_env,
                 pane_rect,
                 theme,
                 shaper,
@@ -419,4 +444,412 @@ fn render_unsupported_file_card(
             hit_regions,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_plugin_detail_page(
+    doc_id: DocId,
+    plugin_id: &str,
+    plugin_opt: Option<&MarketplacePlugin>,
+    term_env: &DetectedTerminalEnv,
+    pane_rect: Rect,
+    theme: &Theme,
+    shaper: &mut TextShaper,
+    ui_style: TextStyle,
+    ui_bold: TextStyle,
+    base_lh: f32,
+    mouse_x: f32,
+    mouse_y: f32,
+    layer: &mut RenderLayer,
+    hit_regions: &mut Vec<(Rect, UiAction)>,
+) {
+    let pad_x = 36.0f32.min((pane_rect.w * 0.06).max(16.0));
+    let cx = pane_rect.x + pad_x;
+    let cw = (pane_rect.w - pad_x * 2.0).clamp(200.0, 720.0);
+    let mut y = pane_rect.y + 28.0;
+
+    let Some(plug) = plugin_opt else {
+        shaper.shape_styled(
+            &format!("未找到插件: {plugin_id}"),
+            ui_bold,
+            cx,
+            y,
+            base_lh,
+            cx,
+            cx + cw,
+            TAB_SPACES,
+            theme.warning,
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+        let _ = draw_pill_button(
+            layer,
+            shaper,
+            theme,
+            ui_style,
+            cx + 110.0,
+            y + base_lh + 12.0,
+            28.0,
+            "关闭详情",
+            false,
+            mouse_x,
+            mouse_y,
+            UiAction::CloseTab(doc_id),
+            hit_regions,
+        );
+        return;
+    };
+
+    // 1. Hero Logo (`54x54`) + Plugin Title + Version + Summary + Slot Badge
+    let logo_sz = 54.0f32;
+    let brand = Rgba::from_hex(plug.accent_hex, 1.0);
+    layer.bg_quads.push(QuadInstance::rounded(
+        cx,
+        y,
+        logo_sz,
+        logo_sz,
+        12.0,
+        brand.with_alpha(0.16),
+        1.2,
+        brand.with_alpha(0.55),
+    ));
+    draw_icon(
+        layer,
+        VectorIcon::from_activity(plug.icon),
+        cx + 14.0,
+        y + 14.0,
+        26.0,
+        brand,
+    );
+
+    let info_x = cx + logo_sz + 18.0;
+    let hero_font = TextStyle::sans((ui_bold.font_size_px * 1.38).round(), true, false);
+    let name_end_x = shaper.shape_styled(
+        &plug.name,
+        hero_font,
+        info_x,
+        y - 2.0,
+        base_lh * 1.3,
+        info_x,
+        cx + cw,
+        TAB_SPACES,
+        theme.fg_primary,
+        &mut layer.mono_glyphs,
+        &mut layer.color_glyphs,
+    );
+
+    let meta_badge = format!(
+        "  v{}  ·  {}  ·  显示位置: {}",
+        plug.version,
+        plug.author,
+        plug.slot.display_label()
+    );
+    shaper.shape_styled(
+        &meta_badge,
+        ui_style,
+        name_end_x + 6.0,
+        y + 1.0,
+        base_lh * 1.2,
+        name_end_x,
+        cx + cw,
+        TAB_SPACES,
+        theme.fg_muted,
+        &mut layer.mono_glyphs,
+        &mut layer.color_glyphs,
+    );
+
+    shaper.shape_styled(
+        &plug.summary,
+        ui_style,
+        info_x,
+        y + base_lh * 1.28,
+        base_lh,
+        info_x,
+        cx + cw,
+        TAB_SPACES,
+        theme.fg_secondary,
+        &mut layer.mono_glyphs,
+        &mut layer.color_glyphs,
+    );
+
+    // 2. Action Buttons Row (`[安装]` / `[打开面板]` / `[卸载]` / `[打开本地系统终端]`)
+    let btn_y = y + logo_sz + 14.0;
+    let btn_h = 30.0;
+    let mut bx = info_x;
+
+    if !plug.installed {
+        let _ = draw_left_action_button(
+            layer,
+            shaper,
+            ui_bold,
+            bx,
+            btn_y,
+            btn_h,
+            "安装",
+            Rgba::from_hex(0x1D4ED8, 1.0),
+            Rgba::from_hex(0x2563EB, 1.0),
+            Rgba::from_hex(0x3B82F6, 1.0),
+            Rgba::WHITE,
+            mouse_x,
+            mouse_y,
+            UiAction::InstallPlugin(plug.id.clone()),
+            hit_regions,
+        );
+    } else {
+        let open_lbl = format!("打开 {}", plug.name);
+        bx = draw_left_action_button(
+            layer,
+            shaper,
+            ui_bold,
+            bx,
+            btn_y,
+            btn_h,
+            &open_lbl,
+            theme.accent_bg,
+            Rgba::from_hex(0x1E3F63, 1.0),
+            theme.accent_border,
+            theme.accent,
+            mouse_x,
+            mouse_y,
+            UiAction::OpenPluginPanel(plug.id.clone()),
+            hit_regions,
+        ) + 10.0;
+
+        if plug.id == "onetext.terminal" {
+            bx = draw_left_action_button(
+                layer,
+                shaper,
+                ui_bold,
+                bx,
+                btn_y,
+                btn_h,
+                "启动本地系统终端",
+                theme.success.with_alpha(0.16),
+                theme.success.with_alpha(0.28),
+                theme.success.with_alpha(0.55),
+                theme.success,
+                mouse_x,
+                mouse_y,
+                UiAction::OpenNativeTerminal(None),
+                hit_regions,
+            ) + 10.0;
+        }
+
+        if plug.builtin {
+            shaper.shape_styled(
+                "✓ 系统内置插件",
+                ui_style,
+                bx + 4.0,
+                btn_y,
+                btn_h,
+                bx,
+                cx + cw,
+                TAB_SPACES,
+                theme.success,
+                &mut layer.mono_glyphs,
+                &mut layer.color_glyphs,
+            );
+        } else {
+            let _ = draw_left_action_button(
+                layer,
+                shaper,
+                ui_style,
+                bx,
+                btn_y,
+                btn_h,
+                "卸载",
+                theme.danger_bg,
+                Rgba::from_hex(0x5C1D24, 1.0),
+                theme.danger,
+                theme.danger,
+                mouse_x,
+                mouse_y,
+                UiAction::UninstallPlugin(plug.id.clone()),
+                hit_regions,
+            );
+        }
+    }
+
+    y = btn_y + btn_h + 18.0;
+    layer.bg_quads.push(QuadInstance::solid(
+        cx,
+        y,
+        cw,
+        1.0,
+        theme.border_hairline,
+    ));
+    y += 18.0;
+
+    // 3. Detailed Introduction Section (with clean multi-line wrapping)
+    shaper.shape_styled(
+        "插件介绍",
+        ui_bold,
+        cx,
+        y,
+        base_lh,
+        cx,
+        cx + cw,
+        TAB_SPACES,
+        theme.fg_primary,
+        &mut layer.mono_glyphs,
+        &mut layer.color_glyphs,
+    );
+    y += base_lh + 10.0;
+
+    let row_step = (base_lh * 1.25).round();
+    for para in &plug.detail_intro {
+        for wrapped_line in wrap_line_to_width(shaper, para, ui_style, cw - 8.0) {
+            if y + row_step > pane_rect.y + pane_rect.h - 12.0 {
+                break;
+            }
+            shaper.shape_styled(
+                &wrapped_line,
+                ui_style,
+                cx + 2.0,
+                y,
+                base_lh,
+                cx,
+                cx + cw,
+                TAB_SPACES,
+                theme.fg_secondary,
+                &mut layer.mono_glyphs,
+                &mut layer.color_glyphs,
+            );
+            y += row_step;
+        }
+        y += 4.0;
+    }
+
+    // 4. Live OS Detection Card for `Terminal`
+    if plug.id == "onetext.terminal" && y + 108.0 <= pane_rect.y + pane_rect.h {
+        y += 10.0;
+        let card_h = (base_lh * 4.2).round().max(96.0);
+        layer.bg_quads.push(QuadInstance::rounded(
+            cx,
+            y,
+            cw,
+            card_h,
+            8.0,
+            Rgba::from_hex(0x141923, 1.0),
+            1.0,
+            theme.border_hairline,
+        ));
+        shaper.shape_styled(
+            "当前系统环境自动识别结果",
+            ui_bold,
+            cx + 14.0,
+            y + 8.0,
+            base_lh,
+            cx,
+            cx + cw - 12.0,
+            TAB_SPACES,
+            theme.success,
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+        let details = [
+            format!("操作系统       :  {}", term_env.os_label),
+            format!("本地系统终端   :  {}", term_env.native_terminal_label),
+            format!(
+                "默认 Shell     :  {} ({})",
+                term_env.shell_label, term_env.shell_program
+            ),
+        ];
+        for (i, line) in details.iter().enumerate() {
+            shaper.shape_styled(
+                line,
+                ui_style,
+                cx + 14.0,
+                y + 12.0 + ((i + 1) as f32) * base_lh,
+                base_lh,
+                cx,
+                cx + cw - 12.0,
+                TAB_SPACES,
+                theme.fg_primary,
+                &mut layer.mono_glyphs,
+                &mut layer.color_glyphs,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_left_action_button(
+    layer: &mut RenderLayer,
+    shaper: &mut TextShaper,
+    style: TextStyle,
+    x: f32,
+    y: f32,
+    h: f32,
+    label: &str,
+    bg: Rgba,
+    bg_hover: Rgba,
+    border: Rgba,
+    fg: Rgba,
+    mouse_x: f32,
+    mouse_y: f32,
+    action: UiAction,
+    hit_regions: &mut Vec<(Rect, UiAction)>,
+) -> f32 {
+    let tw = shaper.x_offset_for_styled_byte(label, style, label.len(), TAB_SPACES);
+    let w = (tw + 26.0).round();
+    let rect = Rect::new(x, y, w, h);
+    let hov = rect.contains(mouse_x, mouse_y);
+
+    layer.bg_quads.push(QuadInstance::rounded(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        5.0,
+        if hov { bg_hover } else { bg },
+        1.0,
+        border,
+    ));
+    shaper.shape_styled(
+        label,
+        style,
+        rect.x + 13.0,
+        rect.y,
+        rect.h,
+        rect.x,
+        rect.x + rect.w,
+        TAB_SPACES,
+        fg,
+        &mut layer.fg_mono_glyphs,
+        &mut layer.color_glyphs,
+    );
+    hit_regions.push((rect, action));
+    x + w
+}
+
+fn wrap_line_to_width(
+    shaper: &mut TextShaper,
+    text: &str,
+    style: TextStyle,
+    max_w: f32,
+) -> Vec<String> {
+    if text.is_empty() || max_w <= 40.0 {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut rem = text;
+    while !rem.is_empty() {
+        let full_w = shaper.x_offset_for_styled_byte(rem, style, rem.len(), TAB_SPACES);
+        if full_w <= max_w {
+            lines.push(rem.to_string());
+            break;
+        }
+        let cut = shaper.byte_at_styled_x(rem, style, max_w, TAB_SPACES);
+        let mut end = cut.min(rem.len());
+        while end > 0 && !rem.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            end = rem.chars().next().map_or(rem.len(), char::len_utf8);
+        }
+        lines.push(rem[..end].to_string());
+        rem = rem[end..].trim_start();
+    }
+    lines
 }

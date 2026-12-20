@@ -8,6 +8,7 @@ mod extension;
 mod file_inspect;
 mod file_tree;
 mod finder;
+mod plugins_host;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,8 @@ use serde::{Deserialize, Serialize};
 pub use clipboard::ClipboardHub;
 pub use document::{DocId, Document, DocumentViewKind, Selection, TAB_SPACES};
 pub use extension::{
-    ActivityIconId, DockSlot, ExtensionRegistry, PanelDescriptor, PluginRecord, WorkbenchDockState,
+    ActivityIconId, DockSlot, ExtensionRegistry, MarketplacePlugin, PanelDescriptor,
+    WorkbenchDockState,
 };
 pub use file_inspect::{
     FileIconKind, FileOpenDisposition, MAX_DIRECT_OPEN_BYTES, classify_file_icon, format_file_size,
@@ -28,6 +30,10 @@ pub use file_inspect::{
 };
 pub use file_tree::{FileTree, FlatTreeEntry, ProjectRoot};
 pub use finder::{FuzzyMatch, fuzzy_match_files, fuzzy_match_multi_projects};
+pub use plugins_host::{
+    DetectedTerminalEnv, MAVEN_LIFECYCLE_GOALS, MavenProjectModule, TerminalPluginHost,
+    discover_maven_modules,
+};
 
 /// Resolves the cross-platform persistent user config directory for OneText
 /// (`~/.config/onetext` on Linux/SpinelOS, `~/Library/Application Support/onetext` on macOS,
@@ -188,6 +194,7 @@ pub struct Workspace {
     pub file_tree: FileTree,
     pub extensions: ExtensionRegistry,
     pub docks: WorkbenchDockState,
+    pub terminal: TerminalPluginHost,
     pub sidebar_visible: bool,
     pub sidebar_width_px: f32,
 
@@ -214,6 +221,7 @@ impl Workspace {
             file_tree: FileTree::new(None),
             extensions: ExtensionRegistry::new(config_dir),
             docks: WorkbenchDockState::default(),
+            terminal: TerminalPluginHost::new(),
             sidebar_visible: true,
             sidebar_width_px: 260.0,
             documents: Vec::new(),
@@ -284,19 +292,33 @@ impl Workspace {
         {
             self.docks.active_left_panel = "onetext.explorer".into();
         }
-        if self
+        if !self.extensions.has_panels_in_slot(DockSlot::BottomPanel) {
+            self.docks.bottom_visible = false;
+            self.docks.active_bottom_panel.clear();
+        } else if self
             .extensions
             .panel_by_id(&self.docks.active_bottom_panel)
             .is_none_or(|p| p.slot != DockSlot::BottomPanel)
+            && let Some(first) = self
+                .extensions
+                .panels_for_slot(DockSlot::BottomPanel)
+                .first()
         {
-            self.docks.active_bottom_panel = "onetext.terminal".into();
+            self.docks.active_bottom_panel = first.id.clone();
         }
-        if self
+        if !self.extensions.has_panels_in_slot(DockSlot::RightAuxiliary) {
+            self.docks.right_visible = false;
+            self.docks.active_right_panel.clear();
+        } else if self
             .extensions
             .panel_by_id(&self.docks.active_right_panel)
             .is_none_or(|p| p.slot != DockSlot::RightAuxiliary)
+            && let Some(first) = self
+                .extensions
+                .panels_for_slot(DockSlot::RightAuxiliary)
+                .first()
         {
-            self.docks.active_right_panel = "onetext.browser".into();
+            self.docks.active_right_panel = first.id.clone();
         }
     }
 
@@ -304,6 +326,7 @@ impl Workspace {
     /// - Clicking the already-active panel while the left dock is open collapses the left dock.
     /// - Clicking any other panel activates it and expands the left dock.
     pub fn select_left_activity(&mut self, panel_id: &str) {
+        self.terminal.input_focused = false;
         if self.sidebar_visible && self.docks.active_left_panel == panel_id {
             self.sidebar_visible = false;
         } else {
@@ -315,7 +338,14 @@ impl Workspace {
     }
 
     pub fn toggle_bottom_dock(&mut self) {
+        if !self.extensions.has_panels_in_slot(DockSlot::BottomPanel) {
+            return;
+        }
         self.docks.bottom_visible = !self.docks.bottom_visible;
+        if !self.docks.bottom_visible {
+            self.terminal.input_focused = false;
+        }
+        self.sanitize_dock_active_panels();
         self.persist_now();
     }
 
@@ -327,7 +357,11 @@ impl Workspace {
     }
 
     pub fn toggle_right_dock(&mut self) {
+        if !self.extensions.has_panels_in_slot(DockSlot::RightAuxiliary) {
+            return;
+        }
         self.docks.right_visible = !self.docks.right_visible;
+        self.sanitize_dock_active_panels();
         self.persist_now();
     }
 
@@ -340,12 +374,131 @@ impl Workspace {
 
     /// Rescans `<config_dir>/plugins/*/plugin.toml` for external extensions at runtime.
     pub fn reload_plugins(&mut self) {
-        self.extensions.reload_external_plugins();
+        self.extensions.rebuild_all();
         self.sanitize_dock_active_panels();
-        let ext_count = self.extensions.plugins().iter().filter(|p| !p.builtin).count();
-        self.status_notice = Some(format!(
-            "扩展注册表已刷新（内置模块 + {ext_count} 个外部插件）"
-        ));
+        let installed_n = self
+            .extensions
+            .marketplace_plugins()
+            .iter()
+            .filter(|p| p.installed)
+            .count();
+        self.status_notice = Some(format!("扩展列表已刷新（已启用 {installed_n} 个插件）"));
+    }
+
+    /// Resolves the best active directory for launching OS Terminal or running Maven commands.
+    pub fn active_working_dir(&self) -> PathBuf {
+        self.file_tree
+            .active_project_root()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.active_doc()
+                    .and_then(|d| d.file_path.as_ref())
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+            })
+            .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// Opens (or focuses) the VS Code-style Extension Detail Tab in the center editor area.
+    pub fn open_plugin_detail_tab(&mut self, plugin_id: &str) {
+        self.terminal.input_focused = false;
+        self.extensions.selected_marketplace_id = Some(plugin_id.to_string());
+        if let Some(existing_id) = self.documents.iter().find_map(|d| match &d.view_kind {
+            DocumentViewKind::PluginDetail { plugin_id: pid } if pid == plugin_id => Some(d.id),
+            _ => None,
+        }) {
+            self.focus_doc(existing_id);
+            return;
+        }
+        let name = self
+            .extensions
+            .marketplace_by_id(plugin_id)
+            .map_or_else(|| plugin_id.to_string(), |p| p.name.clone());
+        let id = self.alloc_doc_id();
+        let doc = Document::new_plugin_detail(id, plugin_id.to_string(), format!("扩展: {name}"));
+        self.register_and_focus_doc(doc);
+    }
+
+    pub fn install_marketplace_plugin(&mut self, plugin_id: &str) {
+        match self.extensions.install_plugin(plugin_id) {
+            Ok((_panel_id, slot)) => {
+                self.sanitize_dock_active_panels();
+                self.persist_now();
+                let name = self
+                    .extensions
+                    .marketplace_by_id(plugin_id)
+                    .map_or(plugin_id, |p| p.name.as_str());
+                self.status_notice = Some(format!(
+                    "已安装 {name} — 已按插件配置添加至{}",
+                    slot.display_label()
+                ));
+            }
+            Err(e) => {
+                self.status_notice = Some(format!("安装插件失败: {e}"));
+            }
+        }
+    }
+
+    pub fn uninstall_marketplace_plugin(&mut self, plugin_id: &str) {
+        match self.extensions.uninstall_plugin(plugin_id) {
+            Ok(name) => {
+                self.sanitize_dock_active_panels();
+                self.persist_now();
+                self.status_notice = Some(format!("已卸载插件: {name}"));
+            }
+            Err(e) => {
+                self.status_notice = Some(format!("卸载插件失败: {e}"));
+            }
+        }
+    }
+
+    /// Opens the dock slot (`left`, `bottom`, or `right`) where `plugin_id` declared itself.
+    pub fn activate_plugin_panel(&mut self, plugin_id: &str) {
+        let Some((panel_id, slot, installed)) = self
+            .extensions
+            .marketplace_by_id(plugin_id)
+            .map(|p| (p.panel_id.clone(), p.slot, p.installed))
+        else {
+            return;
+        };
+        if !installed {
+            self.install_marketplace_plugin(plugin_id);
+        }
+        match slot {
+            DockSlot::LeftPrimary => {
+                self.docks.active_left_panel = panel_id;
+                self.sidebar_visible = true;
+            }
+            DockSlot::BottomPanel => {
+                self.docks.active_bottom_panel = panel_id;
+                self.docks.bottom_visible = true;
+            }
+            DockSlot::RightAuxiliary => {
+                self.docks.active_right_panel = panel_id;
+                self.docks.right_visible = true;
+            }
+        }
+        self.sanitize_dock_active_panels();
+        self.persist_now();
+    }
+
+    /// Spawns the OS-detected native terminal window (`spinel-terminal` / `Terminal.app` / `wt.exe` / `PowerShell`) at `dir`.
+    pub fn launch_native_terminal(&mut self, custom_dir: Option<PathBuf>) {
+        let dir = custom_dir.unwrap_or_else(|| self.active_working_dir());
+        match self.terminal.launch_native_os_terminal(&dir) {
+            Ok(msg) => self.status_notice = Some(msg),
+            Err(e) => self.status_notice = Some(e),
+        }
+    }
+
+    /// Opens the Bottom `Terminal` panel and runs `cmd` asynchronously in `dir`.
+    pub fn run_terminal_command(&mut self, cmd: &str, custom_dir: Option<PathBuf>) {
+        let dir = custom_dir.unwrap_or_else(|| self.active_working_dir());
+        self.docks.active_bottom_panel = "onetext.terminal".into();
+        self.docks.bottom_visible = true;
+        self.terminal.run_command_async(cmd, &dir);
+        self.persist_now();
     }
 
     /// Detaches a mounted project from the sidebar (without deleting files on disk) and persists immediately.
@@ -1130,8 +1283,10 @@ impl Workspace {
             let Some(doc) = self.doc(tab_id) else {
                 continue;
             };
-            // Skip unmodified welcome tab so clean launches always show fresh welcome or real tabs
-            if doc.file_path.is_none() && !doc.dirty && doc.title == "WELCOME.md" {
+            // Skip unmodified welcome tab and transient Plugin Detail tabs
+            if (doc.file_path.is_none() && !doc.dirty && doc.title == "WELCOME.md")
+                || matches!(doc.view_kind, DocumentViewKind::PluginDetail { .. })
+            {
                 continue;
             }
             let unsaved_content = if doc.dirty && doc.buffer.len() <= 8 * 1024 * 1024 {
@@ -1505,81 +1660,75 @@ mod tests {
     }
 
     #[test]
-    fn external_plugin_manifest_discovery_and_multi_dock_slots() {
+    fn marketplace_install_maven_left_and_builtin_terminal_bottom_and_custom_right_slot() {
         let tmp = std::env::temp_dir().join(format!(
             "onetext_plugin_dock_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&tmp);
-        let plugin_dir = tmp.join("plugins").join("community.maven-helper");
-        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
 
-        let manifest = r#"
-[plugin]
-id = "community.maven-helper"
-name = "Maven Build Helper"
-version = "0.1.0"
-description = "Maven POM lifecycle & dependency inspector"
-runtime = "wasm-wasi"
-
-[[contributes.views]]
-id = "maven.lifecycle"
-title = "Maven 生命周期"
-slot = "left"
-icon = "layers"
-description = "Maven Goals & Dependencies"
-
-[[contributes.views]]
-id = "maven.console"
-title = "Maven 构建日志"
-slot = "bottom"
-icon = "terminal"
-"#;
-        fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
-
-        // Session 1: Discover external plugin, switch left Activity Bar to `maven.lifecycle`,
-        // open bottom dock on `maven.console`, and open right dock on `onetext.browser`.
+        // 1. Out of the box: ONLY `Terminal` (built-in, bottom) and `Maven` (installable, left) exist in Marketplace!
+        //    No Browser or Git placeholders!
         {
             let mut ws = Workspace::bootstrap(None, Some(&tmp));
+            let catalog = ws.extensions.marketplace_plugins();
+            assert_eq!(catalog.len(), 2);
+            assert_eq!(catalog[0].name, "Terminal");
+            assert!(catalog[0].builtin && catalog[0].installed);
+            assert_eq!(catalog[0].slot, DockSlot::BottomPanel);
+
+            assert_eq!(catalog[1].name, "Maven");
+            assert!(!catalog[1].builtin && !catalog[1].installed);
+            assert_eq!(catalog[1].slot, DockSlot::LeftPrimary);
+
+            // Auto-detected OS Terminal environment is non-empty!
+            assert!(!ws.terminal.env.os_label.is_empty());
+            assert!(!ws.terminal.env.native_terminal_label.is_empty());
+
+            // Left Activity Bar initially has only core Explorer, Search, Extensions (no Maven until installed!)
             assert!(
-                ws.extensions
-                    .plugins()
+                !ws.extensions
+                    .panels_for_slot(DockSlot::LeftPrimary)
                     .iter()
-                    .any(|p| p.id == "community.maven-helper" && !p.builtin)
+                    .any(|p| p.id == "onetext.maven")
             );
+            assert!(!ws.extensions.has_panels_in_slot(DockSlot::RightAuxiliary));
+
+            // Click [安装] on Maven -> dynamically mounts onto Left Activity Bar and writes `plugin.toml`!
+            ws.install_marketplace_plugin("onetext.maven");
             let left_panels = ws.extensions.panels_for_slot(DockSlot::LeftPrimary);
-            assert!(left_panels.iter().any(|p| p.id == "maven.lifecycle"));
-            // External left panel is inserted BEFORE `onetext.extensions` so Extensions stays at bottom!
+            assert!(left_panels.iter().any(|p| p.id == "onetext.maven"));
             assert_eq!(left_panels.last().unwrap().id, "onetext.extensions");
 
-            let bottom_panels = ws.extensions.panels_for_slot(DockSlot::BottomPanel);
-            assert!(bottom_panels.iter().any(|p| p.id == "maven.console"));
-
-            ws.select_left_activity("maven.lifecycle");
-            assert!(ws.sidebar_visible);
-            assert_eq!(ws.docks.active_left_panel, "maven.lifecycle");
-
-            ws.select_bottom_panel("maven.console");
+            ws.activate_plugin_panel("onetext.maven");
+            assert_eq!(ws.docks.active_left_panel, "onetext.maven");
+            ws.activate_plugin_panel("onetext.terminal");
             assert!(ws.docks.bottom_visible);
-            assert_eq!(ws.docks.active_bottom_panel, "maven.console");
-
-            ws.toggle_right_dock();
-            assert!(ws.docks.right_visible);
+            assert_eq!(ws.docks.active_bottom_panel, "onetext.terminal");
         }
 
-        // Session 2: Restart workspace -> 4-zone dock selections & plugin discovery persist!
+        // 2. Restart workspace -> installed Maven (`slot = "left"`) and bottom Terminal state persist!
         {
             let mut ws2 = Workspace::bootstrap(None, Some(&tmp));
-            assert_eq!(ws2.docks.active_left_panel, "maven.lifecycle");
+            assert!(
+                ws2.extensions
+                    .marketplace_by_id("onetext.maven")
+                    .unwrap()
+                    .installed
+            );
+            assert_eq!(ws2.docks.active_left_panel, "onetext.maven");
             assert!(ws2.docks.bottom_visible);
-            assert_eq!(ws2.docks.active_bottom_panel, "maven.console");
-            assert!(ws2.docks.right_visible);
 
-            // Clicking active left activity icon collapses the left dock; clicking again re-expands it!
-            ws2.select_left_activity("maven.lifecycle");
-            assert!(!ws2.sidebar_visible);
-            ws2.select_left_activity("maven.lifecycle");
-            assert!(ws2.sidebar_visible);
+            // Uninstall Maven -> immediately unmounts from Left Activity Bar and falls back to Explorer!
+            ws2.uninstall_marketplace_plugin("onetext.maven");
+            assert!(
+                !ws2.extensions
+                    .panels_for_slot(DockSlot::LeftPrimary)
+                    .iter()
+                    .any(|p| p.id == "onetext.maven")
+            );
+            assert_eq!(ws2.docks.active_left_panel, "onetext.explorer");
         }
 
         let _ = fs::remove_dir_all(&tmp);

@@ -250,8 +250,9 @@ impl OneTextApp {
             return;
         };
 
-        // Non-blocking checks for external file tree or background syntax updates
+        // Non-blocking checks for external file tree or background terminal / syntax updates
         let _ = ws.file_tree.poll_fs_changes();
+        let _ = ws.terminal.poll_output();
 
         let frame_t0 = Instant::now();
         let (vw, vh) = renderer.viewport_size();
@@ -548,6 +549,38 @@ impl OneTextApp {
             UiAction::ReloadPlugins => {
                 ws.reload_plugins();
             }
+            UiAction::OpenPluginDetail(plugin_id) => {
+                ws.open_plugin_detail_tab(&plugin_id);
+                self.update_window_title();
+            }
+            UiAction::InstallPlugin(plugin_id) => {
+                ws.install_marketplace_plugin(&plugin_id);
+            }
+            UiAction::UninstallPlugin(plugin_id) => {
+                ws.uninstall_marketplace_plugin(&plugin_id);
+            }
+            UiAction::OpenPluginPanel(plugin_id) => {
+                ws.activate_plugin_panel(&plugin_id);
+            }
+            UiAction::OpenNativeTerminal(dir_opt) => {
+                ws.launch_native_terminal(dir_opt);
+            }
+            UiAction::FocusTerminalInput => {
+                ws.terminal.input_focused = true;
+            }
+            UiAction::SubmitTerminalCommand => {
+                let cmd = std::mem::take(&mut ws.terminal.input_line);
+                if !cmd.trim().is_empty() {
+                    ws.run_terminal_command(&cmd, None);
+                }
+            }
+            UiAction::ClearTerminalOutput => {
+                ws.terminal.clear_output();
+            }
+            UiAction::RunMavenGoal { dir, goal } => {
+                let cmd = format!("mvn {goal}");
+                ws.run_terminal_command(&cmd, Some(dir));
+            }
             UiAction::FocusTab(id) => {
                 ws.focus_doc(id);
                 self.update_window_title();
@@ -834,6 +867,10 @@ impl OneTextApp {
                     ws.find_next_in_active_doc(query, forward);
                 }
                 self.ensure_active_cursor_visible();
+            }
+            UiAction::SubmitModal => {
+                ws.submit_active_modal();
+                self.update_window_title();
             }
             UiAction::CloseModal => {
                 ws.modal = WorkspaceModal::None;
@@ -1299,6 +1336,14 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                         return;
                     }
 
+                    if ws.terminal.input_focused && ws.docks.bottom_visible {
+                        if let Ime::Commit(text) = ime {
+                            ws.terminal.input_line.push_str(&text);
+                            self.note_user_activity();
+                        }
+                        return;
+                    }
+
                     if let Some(doc) = ws.active_doc_mut()
                         && doc.is_text_editable()
                     {
@@ -1390,6 +1435,46 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                 // Route input to active modal if open
                 if self.handle_modal_key_input(&event) {
                     return;
+                }
+
+                // Route input to Bottom `Terminal` command bar when focused (unless Ctrl/Alt shortcut)
+                if !primary_mod
+                    && !alt
+                    && let Some(ref mut ws) = self.workspace
+                    && ws.terminal.input_focused
+                    && ws.docks.bottom_visible
+                {
+                    match event.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            ws.terminal.input_focused = false;
+                            self.note_user_activity();
+                            return;
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            let cmd = std::mem::take(&mut ws.terminal.input_line);
+                            if !cmd.trim().is_empty() {
+                                ws.run_terminal_command(&cmd, None);
+                            }
+                            self.note_user_activity();
+                            return;
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            ws.terminal.input_line.pop();
+                            self.note_user_activity();
+                            return;
+                        }
+                        _ => {
+                            if let Some(ref txt) = event.text {
+                                let clean: String =
+                                    txt.chars().filter(|&c| c >= ' ' && c != '\u{7f}').collect();
+                                if !clean.is_empty() {
+                                    ws.terminal.input_line.push_str(&clean);
+                                    self.note_user_activity();
+                                    return;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Handle `/` Slash Command Menu navigation (`Up`, `Down`, `Enter`, `Tab`, `Esc`)
@@ -1589,11 +1674,6 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                             "j" | "J" => {
                                 if let Some(ref mut ws) = self.workspace {
                                     ws.toggle_bottom_dock();
-                                }
-                            }
-                            "g" | "G" if shift => {
-                                if let Some(ref mut ws) = self.workspace {
-                                    ws.select_left_activity("onetext.git");
                                 }
                             }
                             "i" | "I" => {
@@ -1972,6 +2052,7 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                         if let Some(ref mut ws) = self.workspace {
                             ws.active_pane = pl.pane_idx;
                             ws.slash_menu = None;
+                            ws.terminal.input_focused = false;
                         }
                         if pl.is_text_editor
                             && let Some(off) = self.screen_pos_to_doc_offset(pl, mx, my)
@@ -2153,6 +2234,21 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
             return;
         }
         let now = Instant::now();
+
+        // Stream live background command output into the bottom `Terminal` dock
+        if let Some(ref mut ws) = self.workspace {
+            if ws.terminal.poll_output()
+                && let Some(ref win) = self.window
+            {
+                win.request_redraw();
+            }
+            if ws.terminal.running {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    now + Duration::from_millis(45),
+                ));
+                return;
+            }
+        }
         if !self.focused || now.duration_since(self.last_input_time) >= CURSOR_BLINK_IDLE_STOP {
             if !self.cursor_visible && self.focused {
                 self.cursor_visible = true;

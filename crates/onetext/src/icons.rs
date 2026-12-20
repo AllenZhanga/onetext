@@ -11,12 +11,12 @@ pub enum VectorIcon {
     ChevronDown,
     ChevronRight,
     SidebarPanel,
+    RightDockPanel,
     ExplorerFiles,
     Search,
-    SourceControl,
+    Maven,
     Layers,
     Terminal,
-    Globe,
     Extensions,
     Plus,
     NewFile,
@@ -41,10 +41,9 @@ impl VectorIcon {
         match id {
             ActivityIconId::Explorer => Self::ExplorerFiles,
             ActivityIconId::Search => Self::Search,
-            ActivityIconId::SourceControl => Self::SourceControl,
+            ActivityIconId::Maven => Self::Maven,
             ActivityIconId::Layers => Self::Layers,
             ActivityIconId::Terminal => Self::Terminal,
-            ActivityIconId::Globe => Self::Globe,
             ActivityIconId::Extensions => Self::Extensions,
         }
     }
@@ -182,6 +181,34 @@ pub fn draw_icon(
             ));
         }
 
+        VectorIcon::RightDockPanel => {
+            let w = (s * 0.94).round();
+            let h = (s * 0.80).round();
+            let ox = (x + (s - w) * 0.5).round();
+            let oy = (y + (s - h) * 0.5).round();
+            layer.fg_quads.push(QuadInstance::rounded(
+                ox,
+                oy,
+                w,
+                h,
+                2.4,
+                Rgba::TRANSPARENT,
+                1.35,
+                color,
+            ));
+            let sb_w = (w * 0.36).round().max(3.5);
+            layer.fg_quads.push(QuadInstance::rounded(
+                ox + w - sb_w - 1.5,
+                oy + 1.5,
+                sb_w,
+                (h - 3.0).max(2.0),
+                1.2,
+                color.with_alpha(color.0[3] * 0.75),
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+        }
+
         VectorIcon::ExplorerFiles => {
             // Classic VS Code overlapping two-document Explorer icon
             let w = (s * 0.58).round();
@@ -208,45 +235,65 @@ pub fn draw_icon(
             ));
         }
 
-        VectorIcon::SourceControl => {
-            // Git branch graph: trunk + 2 commit rings + right branch node
-            let lx = (x + s * 0.28).round();
-            let rx = (x + s * 0.70).round();
-            let top_y = (y + s * 0.16).round();
-            let bot_y = (y + s * 0.72).round();
-            let mid_y = (y + s * 0.36).round();
-            let r = 3.6f32;
-
-            layer.fg_quads.push(QuadInstance::solid(
-                lx + 1.1,
-                top_y + 3.0,
-                1.5,
-                (bot_y - top_y - 2.0).max(4.0),
+        VectorIcon::Maven => {
+            // Crisp geometric 'M' badge inside rounded frame for Apache Maven
+            let d = (s * 0.86).round();
+            let ox = (x + (s - d) * 0.5).round();
+            let oy = (y + (s - d) * 0.5).round();
+            layer.fg_quads.push(QuadInstance::rounded(
+                ox,
+                oy,
+                d,
+                d,
+                3.0,
+                Rgba::TRANSPARENT,
+                1.35,
                 color,
             ));
-            // Branch connector curve
+            let leg_h = (d * 0.50).round().max(5.0);
+            let leg_y = (oy + (d - leg_h) * 0.5).round();
+            let stroke = 1.65;
+            // Left pillar, center V-pillar, right pillar forming bold 'M'
             layer.fg_quads.push(QuadInstance::rounded(
-                lx + 1.5,
-                mid_y + 2.5,
-                (rx - lx).max(3.0),
-                1.5,
+                ox + 2.6,
+                leg_y,
+                stroke,
+                leg_h,
                 0.7,
                 color,
                 0.0,
                 Rgba::TRANSPARENT,
             ));
-            for (nx, ny) in [(lx, top_y), (lx, bot_y), (rx, mid_y)] {
-                layer.fg_quads.push(QuadInstance::rounded(
-                    nx,
-                    ny,
-                    r,
-                    r,
-                    r * 0.5,
-                    Rgba::from_hex(0x0E121B, 1.0),
-                    1.35,
-                    color,
-                ));
-            }
+            layer.fg_quads.push(QuadInstance::rounded(
+                ox + d - 2.6 - stroke,
+                leg_y,
+                stroke,
+                leg_h,
+                0.7,
+                color,
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+            layer.fg_quads.push(QuadInstance::rounded(
+                ox + 2.8,
+                leg_y,
+                (d - 5.6).max(4.0),
+                1.6,
+                0.7,
+                color,
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+            layer.fg_quads.push(QuadInstance::rounded(
+                (ox + d * 0.5 - 0.8).round(),
+                leg_y + 1.2,
+                1.6,
+                (leg_h * 0.68).max(3.0),
+                0.7,
+                color,
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
         }
 
         VectorIcon::Layers => {
@@ -344,41 +391,6 @@ pub fn draw_icon(
                 color,
                 0.0,
                 Rgba::TRANSPARENT,
-            ));
-        }
-
-        VectorIcon::Globe => {
-            // WebView Browser globe: outer ring + meridian oval + equator bar
-            let d = (s * 0.84).round();
-            let ox = (x + (s - d) * 0.5).round();
-            let oy = (y + (s - d) * 0.5).round();
-            layer.fg_quads.push(QuadInstance::rounded(
-                ox,
-                oy,
-                d,
-                d,
-                d * 0.5,
-                Rgba::TRANSPARENT,
-                1.35,
-                color,
-            ));
-            let mw = (d * 0.46).round().max(4.0);
-            layer.fg_quads.push(QuadInstance::rounded(
-                (ox + (d - mw) * 0.5).round(),
-                oy + 1.0,
-                mw,
-                d - 2.0,
-                mw * 0.5,
-                Rgba::TRANSPARENT,
-                1.15,
-                color.with_alpha(color.0[3] * 0.80),
-            ));
-            layer.fg_quads.push(QuadInstance::solid(
-                ox + 1.2,
-                (oy + d * 0.5 - 0.6).round(),
-                d - 2.4,
-                1.2,
-                color.with_alpha(color.0[3] * 0.85),
             ));
         }
 

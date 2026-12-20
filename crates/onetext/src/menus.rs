@@ -345,28 +345,21 @@ fn build_app_category_items(ws: &Workspace, cat: AppMenuCategory) -> Vec<MenuIte
         AppMenuCategory::View => vec![
             MenuItemSpec::Command {
                 icon: Some(VectorIcon::SidebarPanel),
-                label: "显示 / 隐藏左侧停靠栏".into(),
+                label: "显示 / 隐藏左侧栏".into(),
                 shortcut: "Ctrl+B",
                 danger: false,
                 action: UiAction::ToggleSidebar,
             },
             MenuItemSpec::Command {
                 icon: Some(VectorIcon::Terminal),
-                label: "切换底部终端 / 输出扩展槽".into(),
+                label: "切换底部 Terminal 面板".into(),
                 shortcut: "Ctrl+J",
                 danger: false,
                 action: UiAction::ToggleBottomDock,
             },
             MenuItemSpec::Command {
-                icon: Some(VectorIcon::Globe),
-                label: "切换右侧浏览器 / 辅助扩展槽".into(),
-                shortcut: "Ctrl+Alt+B",
-                danger: false,
-                action: UiAction::ToggleRightDock,
-            },
-            MenuItemSpec::Command {
                 icon: Some(VectorIcon::Extensions),
-                label: "扩展插件与停靠槽管理".into(),
+                label: "打开扩展市场".into(),
                 shortcut: "Ctrl+Shift+X",
                 danger: false,
                 action: UiAction::SelectLeftActivity("onetext.extensions".into()),
@@ -1516,48 +1509,50 @@ pub fn render_active_modal(
         return;
     }
 
-    // Single-line Folder CRUD & SaveAs Input / Confirmation Modals
+    // Single-line Folder CRUD & SaveAs Input / Confirmation Modals (Mouse Buttons + Enter/Esc)
     let is_save_as = matches!(ws.modal, WorkspaceModal::SaveAs { .. });
-    let (icon, title, body, is_danger) = match &ws.modal {
+    let (icon, title, body, confirm_label, is_danger) = match &ws.modal {
         WorkspaceModal::NewFile { base_dir, input } => (
             VectorIcon::NewFile,
-            format!("新建文件 (位于 {}) — Enter 确认 / Esc 取消", short_dir(base_dir)),
+            format!("新建文件 (位于 {})", short_dir(base_dir)),
             format!("{input}▏"),
+            "创建 (Enter)",
             false,
         ),
         WorkspaceModal::SaveAs {
             base_dir, input, ..
         } => (
             VectorIcon::Edit,
-            format!(
-                "保存当前文档 (目录: {}) — Enter 保存正文 / Esc 取消",
-                short_dir(base_dir)
-            ),
+            format!("保存当前文档 (目录: {})", short_dir(base_dir)),
             format!("{input}▏"),
+            "保存 (Enter)",
             false,
         ),
         WorkspaceModal::NewFolder { base_dir, input } => (
             VectorIcon::FolderPlus,
-            format!("新建文件夹 (位于 {}) — Enter 确认 / Esc 取消", short_dir(base_dir)),
+            format!("新建文件夹 (位于 {})", short_dir(base_dir)),
             format!("{input}▏"),
+            "创建 (Enter)",
             false,
         ),
         WorkspaceModal::RenameEntry { target, input } => (
             VectorIcon::Edit,
-            format!("重命名 {} — Enter 确认 / Esc 取消", short_dir(target)),
+            format!("重命名 {}", short_dir(target)),
             format!("{input}▏"),
+            "确定 (Enter)",
             false,
         ),
         WorkspaceModal::ConfirmDelete { target } => (
             VectorIcon::Warning,
-            "确认永久删除？(按 Enter 确认删除，按 Esc 取消)".to_string(),
+            "确认永久删除此项？".to_string(),
             target.to_string_lossy().into_owned(),
+            "确认删除 (Enter)",
             true,
         ),
         _ => return,
     };
 
-    let mh = 80.0;
+    let mh = 118.0;
     overlay.bg_quads.push(QuadInstance::elevated(
         mx,
         my,
@@ -1645,6 +1640,74 @@ pub fn render_active_modal(
         theme.fg_primary,
         &mut overlay.fg_mono_glyphs,
         &mut overlay.color_glyphs,
+    );
+
+    // Bottom-right clickable Confirm & Cancel buttons (keyboard Enter / Esc remain active!)
+    let btn_y = my + 78.0;
+    let btn_h = 28.0;
+    let confirm_tw =
+        shaper.x_offset_for_styled_byte(confirm_label, ui_bold, confirm_label.len(), TAB_SPACES);
+    let confirm_w = (confirm_tw + 22.0).round();
+    let confirm_rect = Rect::new(mx + mw - 12.0 - confirm_w, btn_y, confirm_w, btn_h);
+    let confirm_hov = confirm_rect.contains(hud.mouse_x, hud.mouse_y);
+
+    overlay.bg_quads.push(QuadInstance::rounded(
+        confirm_rect.x,
+        confirm_rect.y,
+        confirm_rect.w,
+        confirm_rect.h,
+        6.0,
+        if is_danger {
+            if confirm_hov {
+                Rgba::from_hex(0x5C1D24, 1.0)
+            } else {
+                theme.danger_bg
+            }
+        } else if confirm_hov {
+            Rgba::from_hex(0x1E3F63, 1.0)
+        } else {
+            theme.accent_bg
+        },
+        1.0,
+        if is_danger {
+            theme.danger
+        } else {
+            theme.accent_border
+        },
+    ));
+    shaper.shape_styled(
+        confirm_label,
+        ui_bold,
+        confirm_rect.x + 11.0,
+        confirm_rect.y,
+        confirm_rect.h,
+        confirm_rect.x,
+        confirm_rect.x + confirm_rect.w,
+        TAB_SPACES,
+        if is_danger {
+            theme.danger
+        } else {
+            theme.accent
+        },
+        &mut overlay.fg_mono_glyphs,
+        &mut overlay.color_glyphs,
+    );
+    hit_regions.push((confirm_rect, UiAction::SubmitModal));
+
+    let _ = draw_pill_button(
+        overlay,
+        shaper,
+        theme,
+        ui_style,
+        confirm_rect.x - 8.0,
+        btn_y,
+        btn_h,
+        "取消 (Esc)",
+        false,
+        hud.mouse_x,
+        hud.mouse_y,
+        UiAction::CloseModal,
+        hit_regions,
     );
 }
 

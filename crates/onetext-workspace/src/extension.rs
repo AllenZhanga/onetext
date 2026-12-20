@@ -1,22 +1,25 @@
-//! Extensible Micro-Kernel Workbench Registry (`ExtensionRegistry`) & 4-Zone Dock Topology.
+//! Extensible Workbench Plugin Registry (`ExtensionRegistry`), Marketplace Catalog,
+//! and Self-Declared 3-Slot Dock Placement (`left` / `bottom` / `right`).
 //!
-//! Models Left Primary Activity Panels (Explorer, Search, Git/SCM, Maven, Extensions),
-//! Bottom Panel Dock Slots (Terminal, Build/Task Output), Right Auxiliary Dock Slots (WebView Browser, Outline),
-//! and dynamic external plugin discovery from `<config_dir>/plugins/*/plugin.toml`.
+//! - Core navigation panels (`项目`, `搜索`, `扩展`) live on the Left Activity Bar without cluttering the Marketplace.
+//! - Plugins themselves declare where they display (`DockSlot::LeftPrimary`, `DockSlot::BottomPanel`, `DockSlot::RightAuxiliary`):
+//!   - `Terminal` (`onetext.terminal`): Built-in plugin (`slot = "bottom"`), auto-detects Linux / Windows / macOS native terminal.
+//!   - `Maven` (`onetext.maven`): Installable Marketplace plugin (`slot = "left"`), persisted via `<config_dir>/plugins/onetext.maven/plugin.toml`.
+//!   - Any external `<config_dir>/plugins/*/plugin.toml` is also discovered and mounted into its self-declared `slot`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Target dock zone in the 4-zone Workbench Shell.
+/// Target dock zone declared by a plugin (`slot = "left" | "bottom" | "right"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DockSlot {
-    /// Left Activity Bar + Primary Side Panel (Explorer, Search, Git, Maven, Extensions...).
+    /// Left Activity Bar + Primary Side Panel (`slot = "left"`).
     LeftPrimary,
-    /// Bottom horizontal dock below editor grid (Terminal PTY, Build/Task Output, Diagnostics...).
+    /// Bottom horizontal dock below editor grid (`slot = "bottom"`).
     BottomPanel,
-    /// Right auxiliary vertical dock (Embedded Browser, Document Outline, AI Copilot...).
+    /// Right auxiliary vertical dock (`slot = "right"`).
     RightAuxiliary,
 }
 
@@ -28,17 +31,32 @@ impl DockSlot {
             _ => Self::LeftPrimary,
         }
     }
+
+    pub const fn manifest_str(self) -> &'static str {
+        match self {
+            Self::LeftPrimary => "left",
+            Self::BottomPanel => "bottom",
+            Self::RightAuxiliary => "right",
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::LeftPrimary => "左侧边栏 (Left)",
+            Self::BottomPanel => "底部面板 (Bottom)",
+            Self::RightAuxiliary => "右侧边栏 (Right)",
+        }
+    }
 }
 
-/// Semantic vector icon identifier available to built-in and external plugin panels.
+/// Semantic vector icon identifier available to workbench views and plugins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ActivityIconId {
     Explorer,
     Search,
-    SourceControl,
+    Maven,
     Layers,
     Terminal,
-    Globe,
     Extensions,
 }
 
@@ -47,16 +65,15 @@ impl ActivityIconId {
         match s.trim().to_ascii_lowercase().as_str() {
             "explorer" | "folder" | "files" => Self::Explorer,
             "search" | "find" => Self::Search,
-            "git" | "scm" | "branch" => Self::SourceControl,
+            "maven" | "mvn" | "java" => Self::Maven,
             "terminal" | "console" | "shell" => Self::Terminal,
-            "globe" | "browser" | "web" => Self::Globe,
             "extensions" | "plugin" | "puzzle" => Self::Extensions,
             _ => Self::Layers,
         }
     }
 }
 
-/// A view / panel contributed to one of the Workbench dock zones.
+/// A view / panel mounted into one of the Workbench dock zones.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelDescriptor {
     pub id: String,
@@ -68,20 +85,30 @@ pub struct PanelDescriptor {
     pub description: String,
 }
 
-/// Metadata record for a registered built-in module or discovered external plugin.
+/// Clean VS Code-style Marketplace & Installed Plugin entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginRecord {
+pub struct MarketplacePlugin {
     pub id: String,
+    /// Short, clean plugin name (e.g. `"Terminal"`, `"Maven"`).
     pub name: String,
     pub version: String,
-    pub description: String,
-    pub runtime: String,
+    pub author: String,
+    /// Concise single-line description shown in the left Marketplace list.
+    pub summary: String,
+    /// Detailed introduction bullets shown on the Plugin Detail Page when clicked.
+    pub detail_intro: Vec<String>,
+    /// Self-declared dock location (`left`, `bottom`, or `right`).
+    pub slot: DockSlot,
+    pub panel_id: String,
+    pub icon: ActivityIconId,
+    /// Brand accent color (`0xRRGGBB`) for the plugin's Logo badge.
+    pub accent_hex: u32,
     pub builtin: bool,
-    pub enabled: bool,
+    pub installed: bool,
     pub manifest_path: Option<PathBuf>,
 }
 
-/// Persistent layout state for the 4-zone extensible dock shell.
+/// Persistent layout state for the extensible multi-dock shell.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkbenchDockState {
     pub active_left_panel: String,
@@ -98,20 +125,22 @@ impl Default for WorkbenchDockState {
         Self {
             active_left_panel: "onetext.explorer".into(),
             bottom_visible: false,
-            bottom_height_px: 208.0,
+            bottom_height_px: 216.0,
             active_bottom_panel: "onetext.terminal".into(),
             right_visible: false,
-            right_width_px: 310.0,
-            active_right_panel: "onetext.browser".into(),
+            right_width_px: 290.0,
+            active_right_panel: String::new(),
         }
     }
 }
 
-/// Central registry of all built-in capabilities and user-installed plugins.
+/// Central registry managing core workbench views, built-in plugins, and installable Marketplace/disk plugins.
 pub struct ExtensionRegistry {
-    plugins: Vec<PluginRecord>,
+    marketplace: Vec<MarketplacePlugin>,
     panels: Vec<PanelDescriptor>,
     plugins_dir: Option<PathBuf>,
+    /// Selected plugin ID currently highlighted in the left `扩展` list.
+    pub selected_marketplace_id: Option<String>,
 }
 
 impl Default for ExtensionRegistry {
@@ -124,133 +153,107 @@ impl ExtensionRegistry {
     pub fn new(config_dir: Option<&Path>) -> Self {
         let plugins_dir = config_dir.map(|c| c.join("plugins"));
         let mut reg = Self {
-            plugins: Vec::new(),
+            marketplace: Vec::new(),
             panels: Vec::new(),
             plugins_dir,
+            selected_marketplace_id: Some("onetext.terminal".into()),
         };
-        reg.register_builtin_contributions();
-        reg.reload_external_plugins();
+        reg.rebuild_all();
         reg
     }
 
-    fn register_builtin_contributions(&mut self) {
-        self.plugins.extend([
-            PluginRecord {
-                id: "onetext.explorer".into(),
-                name: "Multi-Project Explorer".into(),
-                version: "0.2.0".into(),
-                description: "多项目目录挂载、实时文件树监控与历史项目缓存".into(),
-                runtime: "builtin".into(),
-                builtin: true,
-                enabled: true,
-                manifest_path: None,
-            },
-            PluginRecord {
-                id: "onetext.git-slot".into(),
-                name: "Git / SCM Extension Slot".into(),
-                version: "0.2.0".into(),
-                description: "源码版本控制左侧栏扩展槽（预留接入外部 Git RPC 插件）".into(),
-                runtime: "slot-host".into(),
-                builtin: true,
-                enabled: true,
-                manifest_path: None,
-            },
-            PluginRecord {
-                id: "onetext.terminal-slot".into(),
-                name: "Terminal & Build Dock Slot".into(),
-                version: "0.2.0".into(),
-                description: "底部停靠面板槽（预留接入 PTY 伪终端、Maven/Cargo 构建日志）".into(),
-                runtime: "slot-host".into(),
-                builtin: true,
-                enabled: true,
-                manifest_path: None,
-            },
-            PluginRecord {
-                id: "onetext.browser-slot".into(),
-                name: "Browser & Auxiliary Dock Slot".into(),
-                version: "0.2.0".into(),
-                description: "右侧辅助停靠栏槽（预留接入内嵌 WebView 浏览器、大纲、AI 助手）".into(),
-                runtime: "slot-host".into(),
-                builtin: true,
-                enabled: true,
-                manifest_path: None,
-            },
-        ]);
+    fn seed_core_and_official_catalog(&mut self) {
+        self.panels.clear();
+        self.marketplace.clear();
 
-        // Left Activity Bar Contributions
+        // 1. Core Workbench Left Activity Bar Navigation (NOT shown as plugins in Marketplace!)
         self.panels.extend([
             PanelDescriptor {
                 id: "onetext.explorer".into(),
-                title: "项目资源管理器".into(),
+                title: "项目".into(),
                 slot: DockSlot::LeftPrimary,
                 icon: ActivityIconId::Explorer,
-                plugin_id: "onetext.explorer".into(),
+                plugin_id: "onetext.core".into(),
                 builtin: true,
-                description: "多项目文件树与历史缓存".into(),
+                description: "多项目目录管理与实时文件树".into(),
             },
             PanelDescriptor {
                 id: "onetext.search".into(),
-                title: "全局搜索与导航".into(),
+                title: "搜索".into(),
                 slot: DockSlot::LeftPrimary,
                 icon: ActivityIconId::Search,
-                plugin_id: "onetext.explorer".into(),
+                plugin_id: "onetext.core".into(),
                 builtin: true,
-                description: "跨挂载项目快速检索文件与内容".into(),
-            },
-            PanelDescriptor {
-                id: "onetext.git".into(),
-                title: "源码管理 (Git 扩展槽)".into(),
-                slot: DockSlot::LeftPrimary,
-                icon: ActivityIconId::SourceControl,
-                plugin_id: "onetext.git-slot".into(),
-                builtin: true,
-                description: "预留 SCM 插件挂载点（支持通过 plugin.toml 或 RPC 扩展接管）".into(),
+                description: "跨项目文件检索与页内搜索".into(),
             },
             PanelDescriptor {
                 id: "onetext.extensions".into(),
-                title: "扩展与停靠槽管理".into(),
+                title: "扩展".into(),
                 slot: DockSlot::LeftPrimary,
                 icon: ActivityIconId::Extensions,
                 plugin_id: "onetext.core".into(),
                 builtin: true,
-                description: "查看已安装插件、外部插件目录及测试底部/右侧扩展停靠槽".into(),
-            },
-            // Bottom Dock Contributions
-            PanelDescriptor {
-                id: "onetext.terminal".into(),
-                title: "终端 (Terminal 扩展槽)".into(),
-                slot: DockSlot::BottomPanel,
-                icon: ActivityIconId::Terminal,
-                plugin_id: "onetext.terminal-slot".into(),
-                builtin: true,
-                description: "底部面板预留槽位：后续由独立 PTY 终端插件进程挂载，不阻塞 120Hz 渲染主线程".into(),
-            },
-            PanelDescriptor {
-                id: "onetext.output".into(),
-                title: "构建输出 (Maven / Cargo / Tasks)".into(),
-                slot: DockSlot::BottomPanel,
-                icon: ActivityIconId::Layers,
-                plugin_id: "onetext.terminal-slot".into(),
-                builtin: true,
-                description: "底部任务与编译日志流输出槽位，供 Maven / Cargo / LSP 插件写入".into(),
-            },
-            // Right Auxiliary Dock Contributions
-            PanelDescriptor {
-                id: "onetext.browser".into(),
-                title: "内嵌浏览器 (WebView 扩展槽)".into(),
-                slot: DockSlot::RightAuxiliary,
-                icon: ActivityIconId::Globe,
-                plugin_id: "onetext.browser-slot".into(),
-                builtin: true,
-                description: "右侧辅助栏预留槽位：后续可挂载 WebView 浏览器预览、文档大纲或 AI 助手插件".into(),
+                description: "浏览、查看详情与安装扩展插件".into(),
             },
         ]);
+
+        // 2. Official Plugin #1: Built-in `Terminal` (self-defines `slot = BottomPanel`)
+        self.marketplace.push(MarketplacePlugin {
+            id: "onetext.terminal".into(),
+            name: "Terminal".into(),
+            version: "0.2.0".into(),
+            author: "OneText".into(),
+            summary: "自动识别系统并打开本地终端".into(),
+            detail_intro: vec![
+                "内置跨平台本地终端插件，插件自身声明挂载于「底部面板 (Bottom)」。".into(),
+                "• 自动识别当前操作系统（Linux / SpinelOS、Windows、macOS）与默认 Shell。".into(),
+                "• 自动探测本机系统终端（如 spinel-terminal、gnome-terminal、konsole、Windows Terminal、PowerShell、macOS Terminal.app），一键在当前项目目录拉起系统原生终端。".into(),
+                "• 底部面板内置快捷命令栏，可直接输入命令异步执行并实时查看标准输出。".into(),
+            ],
+            slot: DockSlot::BottomPanel,
+            panel_id: "onetext.terminal".into(),
+            icon: ActivityIconId::Terminal,
+            accent_hex: 0x10B981,
+            builtin: true,
+            installed: true,
+            manifest_path: None,
+        });
+        self.panels.push(PanelDescriptor {
+            id: "onetext.terminal".into(),
+            title: "Terminal".into(),
+            slot: DockSlot::BottomPanel,
+            icon: ActivityIconId::Terminal,
+            plugin_id: "onetext.terminal".into(),
+            builtin: true,
+            description: "自动识别系统并打开本地终端".into(),
+        });
+
+        // 3. Official Plugin #2: Installable `Maven` (self-defines `slot = LeftPrimary`)
+        self.marketplace.push(MarketplacePlugin {
+            id: "onetext.maven".into(),
+            name: "Maven".into(),
+            version: "0.2.0".into(),
+            author: "OneText".into(),
+            summary: "Maven 项目识别与生命周期构建".into(),
+            detail_intro: vec![
+                "Java Maven 项目构建管理插件，由插件清单声明挂载于「左侧边栏 (Left)」。".into(),
+                "• 点击「安装」后自动写入 plugin.toml 并动态在左侧活动栏生成 Maven 图标，卸载后立即移除。".into(),
+                "• 自动扫描当前工作台已挂载项目中的 pom.xml 模块。".into(),
+                "• 提供 clean、validate、compile、test、package、install 生命周期一键执行，并联动底部 Terminal 输出构建结果。".into(),
+            ],
+            slot: DockSlot::LeftPrimary,
+            panel_id: "onetext.maven".into(),
+            icon: ActivityIconId::Maven,
+            accent_hex: 0xF97316,
+            builtin: false,
+            installed: false,
+            manifest_path: None,
+        });
     }
 
-    /// Scans `<config_dir>/plugins/*/plugin.toml` and registers all discovered external plugin panels!
-    pub fn reload_external_plugins(&mut self) {
-        self.plugins.retain(|p| p.builtin);
-        self.panels.retain(|p| p.builtin);
+    /// Rebuilds core panels, official catalog, and scans `<config_dir>/plugins/*/plugin.toml`.
+    pub fn rebuild_all(&mut self) {
+        self.seed_core_and_official_catalog();
 
         let Some(ref dir) = self.plugins_dir else {
             return;
@@ -270,32 +273,150 @@ impl ExtensionRegistry {
         for folder in plugin_folders {
             let manifest_file = folder.join("plugin.toml");
             if let Ok(raw) = fs::read_to_string(&manifest_file)
-                && let Some((record, mut contributed_panels)) =
+                && let Some((parsed_plug, contributed_panels)) =
                     parse_plugin_manifest(&raw, &manifest_file)
             {
-                // Insert external left-bar plugins right before `onetext.extensions` so Extensions icon stays at bottom!
-                let ext_pos = self
-                    .panels
-                    .iter()
-                    .position(|p| p.id == "onetext.extensions")
-                    .unwrap_or(self.panels.len());
-                for panel in contributed_panels.drain(..) {
-                    if !self.panels.iter().any(|existing| existing.id == panel.id) {
-                        if panel.slot == DockSlot::LeftPrimary {
-                            self.panels.insert(ext_pos, panel);
-                        } else {
-                            self.panels.push(panel);
-                        }
+                // Update official catalog entry if matching ID (e.g. `onetext.maven`), or append third-party plugin!
+                if let Some(existing) = self
+                    .marketplace
+                    .iter_mut()
+                    .find(|m| m.id == parsed_plug.id)
+                {
+                    existing.installed = true;
+                    existing.manifest_path = Some(manifest_file.clone());
+                    if let Some(first_view) = contributed_panels.first() {
+                        existing.slot = first_view.slot;
+                        existing.panel_id = first_view.id.clone();
+                        existing.icon = first_view.icon;
                     }
+                } else {
+                    self.marketplace.push(parsed_plug);
                 }
-                self.plugins.push(record);
+
+                for panel in contributed_panels {
+                    self.insert_panel_descriptor(panel);
+                }
             }
         }
     }
 
+    fn insert_panel_descriptor(&mut self, panel: PanelDescriptor) {
+        if self.panels.iter().any(|existing| existing.id == panel.id) {
+            return;
+        }
+        if panel.slot == DockSlot::LeftPrimary {
+            // Insert before `onetext.extensions` so the Marketplace icon always stays pinned at the bottom!
+            let ext_pos = self
+                .panels
+                .iter()
+                .position(|p| p.id == "onetext.extensions")
+                .unwrap_or(self.panels.len());
+            self.panels.insert(ext_pos, panel);
+        } else {
+            self.panels.push(panel);
+        }
+    }
+
+    /// Installs a Marketplace plugin (writing `<config_dir>/plugins/<id>/plugin.toml` when configured)
+    /// and dynamically mounts its panel into the plugin's self-declared [`DockSlot`]!
+    pub fn install_plugin(&mut self, plugin_id: &str) -> Result<(String, DockSlot), String> {
+        let Some(idx) = self.marketplace.iter().position(|p| p.id == plugin_id) else {
+            return Err(format!("未找到插件: {plugin_id}"));
+        };
+        if self.marketplace[idx].installed {
+            return Ok((
+                self.marketplace[idx].panel_id.clone(),
+                self.marketplace[idx].slot,
+            ));
+        }
+
+        let name = self.marketplace[idx].name.clone();
+        let ver = self.marketplace[idx].version.clone();
+        let summary = self.marketplace[idx].summary.clone();
+        let slot = self.marketplace[idx].slot;
+        let panel_id = self.marketplace[idx].panel_id.clone();
+        let icon = self.marketplace[idx].icon;
+        let icon_str = match icon {
+            ActivityIconId::Maven => "maven",
+            ActivityIconId::Terminal => "terminal",
+            ActivityIconId::Explorer => "explorer",
+            ActivityIconId::Search => "search",
+            ActivityIconId::Extensions => "extensions",
+            ActivityIconId::Layers => "layers",
+        };
+
+        if let Some(ref base_dir) = self.plugins_dir {
+            let plug_folder = base_dir.join(plugin_id);
+            fs::create_dir_all(&plug_folder)
+                .map_err(|e| format!("创建插件目录失败: {e}"))?;
+            let manifest_path = plug_folder.join("plugin.toml");
+            let toml_content = format!(
+                "[plugin]\n\
+                 id = \"{plugin_id}\"\n\
+                 name = \"{name}\"\n\
+                 version = \"{ver}\"\n\
+                 description = \"{summary}\"\n\n\
+                 [[contributes.views]]\n\
+                 id = \"{panel_id}\"\n\
+                 title = \"{name}\"\n\
+                 slot = \"{}\"\n\
+                 icon = \"{icon_str}\"\n\
+                 description = \"{summary}\"\n",
+                slot.manifest_str()
+            );
+            fs::write(&manifest_path, toml_content)
+                .map_err(|e| format!("写入 plugin.toml 失败: {e}"))?;
+            self.marketplace[idx].manifest_path = Some(manifest_path);
+        }
+
+        self.marketplace[idx].installed = true;
+        self.insert_panel_descriptor(PanelDescriptor {
+            id: panel_id.clone(),
+            title: name,
+            slot,
+            icon,
+            plugin_id: plugin_id.to_string(),
+            builtin: false,
+            description: summary,
+        });
+
+        Ok((panel_id, slot))
+    }
+
+    /// Uninstalls a non-builtin plugin, removing its `plugin.toml` folder and unmounting its dock panel immediately.
+    pub fn uninstall_plugin(&mut self, plugin_id: &str) -> Result<String, String> {
+        let Some(idx) = self.marketplace.iter().position(|p| p.id == plugin_id) else {
+            return Err(format!("未找到插件: {plugin_id}"));
+        };
+        if self.marketplace[idx].builtin {
+            return Err("内置插件不可卸载".into());
+        }
+        let name = self.marketplace[idx].name.clone();
+        if let Some(ref mf) = self.marketplace[idx].manifest_path
+            && let Some(folder) = mf.parent()
+        {
+            let _ = fs::remove_dir_all(folder);
+        } else if let Some(ref base_dir) = self.plugins_dir {
+            let _ = fs::remove_dir_all(base_dir.join(plugin_id));
+        }
+
+        self.panels.retain(|p| p.plugin_id != plugin_id);
+        if plugin_id == "onetext.maven" {
+            self.marketplace[idx].installed = false;
+            self.marketplace[idx].manifest_path = None;
+        } else {
+            self.marketplace.remove(idx);
+        }
+        Ok(name)
+    }
+
     #[inline]
-    pub fn plugins(&self) -> &[PluginRecord] {
-        &self.plugins
+    pub fn marketplace_plugins(&self) -> &[MarketplacePlugin] {
+        &self.marketplace
+    }
+
+    pub fn marketplace_by_id(&self, id: &str) -> Option<&MarketplacePlugin> {
+        self.marketplace.iter().find(|p| p.id == id)
     }
 
     #[inline]
@@ -303,13 +424,12 @@ impl ExtensionRegistry {
         &self.panels
     }
 
-    #[inline]
-    pub fn plugins_dir(&self) -> Option<&Path> {
-        self.plugins_dir.as_deref()
-    }
-
     pub fn panels_for_slot(&self, slot: DockSlot) -> Vec<&PanelDescriptor> {
         self.panels.iter().filter(|p| p.slot == slot).collect()
+    }
+
+    pub fn has_panels_in_slot(&self, slot: DockSlot) -> bool {
+        self.panels.iter().any(|p| p.slot == slot)
     }
 
     pub fn panel_by_id(&self, id: &str) -> Option<&PanelDescriptor> {
@@ -321,7 +441,7 @@ impl ExtensionRegistry {
 fn parse_plugin_manifest(
     raw: &str,
     manifest_path: &Path,
-) -> Option<(PluginRecord, Vec<PanelDescriptor>)> {
+) -> Option<(MarketplacePlugin, Vec<PanelDescriptor>)> {
     #[derive(Default)]
     struct ViewDraft {
         id: String,
@@ -335,8 +455,8 @@ fn parse_plugin_manifest(
     let mut plug_id = String::new();
     let mut plug_name = String::new();
     let mut plug_ver = "0.1.0".to_string();
+    let mut plug_author = "Community".to_string();
     let mut plug_desc = String::new();
-    let mut plug_runtime = "wasm-wasi".to_string();
 
     let mut views: Vec<ViewDraft> = Vec::new();
 
@@ -370,8 +490,8 @@ fn parse_plugin_manifest(
                 "id" => plug_id = val,
                 "name" => plug_name = val,
                 "version" => plug_ver = val,
+                "author" => plug_author = val,
                 "description" => plug_desc = val,
-                "runtime" => plug_runtime = val,
                 _ => {}
             },
             "view" => {
@@ -397,12 +517,12 @@ fn parse_plugin_manifest(
         plug_name = plug_id.clone();
     }
 
-    let panels = views
+    let panels: Vec<PanelDescriptor> = views
         .into_iter()
         .filter(|v| !v.id.is_empty())
         .map(|v| PanelDescriptor {
             title: if v.title.is_empty() {
-                v.id.clone()
+                plug_name.clone()
             } else {
                 v.title
             },
@@ -419,14 +539,29 @@ fn parse_plugin_manifest(
         })
         .collect();
 
-    let record = PluginRecord {
+    let first_slot = panels.first().map_or(DockSlot::LeftPrimary, |p| p.slot);
+    let first_panel_id = panels
+        .first()
+        .map_or_else(|| plug_id.clone(), |p| p.id.clone());
+    let first_icon = panels.first().map_or(ActivityIconId::Layers, |p| p.icon);
+
+    let record = MarketplacePlugin {
         id: plug_id,
         name: plug_name,
         version: plug_ver,
-        description: plug_desc,
-        runtime: plug_runtime,
+        author: plug_author,
+        summary: plug_desc.clone(),
+        detail_intro: vec![if plug_desc.is_empty() {
+            "通过 plugin.toml 加载的外部扩展插件。".into()
+        } else {
+            plug_desc
+        }],
+        slot: first_slot,
+        panel_id: first_panel_id,
+        icon: first_icon,
+        accent_hex: 0x38BDF8,
         builtin: false,
-        enabled: true,
+        installed: true,
         manifest_path: Some(manifest_path.to_path_buf()),
     };
 

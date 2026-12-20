@@ -1,21 +1,30 @@
-//! 4-Zone Extensible Workbench Dock Shell (`docs/PLUGIN_ARCHITECTURE.md`):
-//! 1. Left Activity Bar (`ACTIVITY_BAR_W = 42.0`): dynamic icon rail driven by [`ExtensionRegistry`]
-//!    (Project Explorer, Global Search, Git/SCM, external `plugin.toml` plugins like Maven, + bottom-pinned Extensions).
-//! 2. Extensible Left Primary Panels: Global Search launcher, Extension & Dock Slots Manager, and Plugin Slot Hosts.
-//! 3. Collapsible Bottom Panel Dock (`Ctrl+J`): Terminal & Build/Task Output extension slots.
-//! 4. Collapsible Right Auxiliary Dock (`Ctrl+Alt+B`): WebView Browser & Auxiliary extension slots.
+//! Extensible Workbench Dock Shell:
+//! 1. Left Activity Bar (`ACTIVITY_BAR_W = 42.0`): core navigation (`项目`, `搜索`, bottom `扩展`)
+//!    + any installed plugin declaring `slot = "left"` (such as **`Maven`**).
+//! 2. VS Code-style Extensions Marketplace (`扩展`): Logo + Short Name + Concise Description;
+//!    clicking any item opens its full **Plugin Detail View** tab in the center pane.
+//! 3. Left **`Maven`** Plugin Panel (`onetext.maven`, `slot = "left"`): `pom.xml` discovery & lifecycle runner.
+//! 4. Bottom **`Terminal`** Built-in Plugin (`onetext.terminal`, `slot = "bottom"`, `Ctrl+J`):
+//!    auto-detects Linux / Windows / macOS native terminal & shell, 1-click launches system terminal,
+//!    and provides an interactive quick-command bar.
 
 use onetext_gpu::{QuadInstance, RenderLayer, Rgba, SceneBatch, TextShaper, TextStyle};
-use onetext_workspace::{DockSlot, PanelDescriptor, TAB_SPACES, Workspace};
+use onetext_workspace::{
+    DockSlot, MAVEN_LIFECYCLE_GOALS, PanelDescriptor, TAB_SPACES, Workspace, discover_maven_modules,
+};
 
 use crate::icons::{VectorIcon, draw_icon};
+use crate::menus::short_dir;
 use crate::theme::Theme;
-use crate::ui_types::{FrameUiOutput, Rect, TelemetryHud, UiAction, draw_icon_button};
+use crate::ui_types::{
+    FrameUiOutput, Rect, TelemetryHud, UiAction, draw_icon_button, draw_pill_button,
+    fit_text_ellipsis,
+};
 
 pub const ACTIVITY_BAR_W: f32 = 42.0;
 
 /// Renders the far-left vertical Activity Bar (`0..42px`) and returns an optional
-/// `(center_y, tooltip_label)` if the user is hovering an Activity Bar icon.
+/// `(center_y, tooltip_label)` when hovering an icon.
 pub fn render_activity_bar(
     ws: &Workspace,
     theme: &Theme,
@@ -133,7 +142,7 @@ pub fn render_activity_bar(
     hovered_tip
 }
 
-/// Renders a crisp floating tooltip badge next to a hovered Activity Bar icon.
+/// Renders a floating tooltip badge next to a hovered Activity Bar icon.
 pub fn render_activity_tooltip(
     center_y: f32,
     label: &str,
@@ -175,8 +184,8 @@ pub fn render_activity_tooltip(
     );
 }
 
-/// Renders any non-Explorer Left Primary Panel (`onetext.search`, `onetext.extensions`, `onetext.git`,
-/// or external user plugins discovered via `plugin.toml` such as Maven).
+/// Renders any non-Explorer Left Primary Panel (`onetext.search`, `onetext.extensions`, `onetext.maven`,
+/// or third-party `slot = "left"` plugins).
 #[allow(clippy::too_many_arguments)]
 pub fn render_extensible_left_panel(
     ws: &mut Workspace,
@@ -213,20 +222,55 @@ pub fn render_extensible_left_panel(
     ));
 
     let hdr_h = (base_lh + 12.0).round();
-    let active_id = ws.docks.active_left_panel.as_str();
+    let active_id = ws.docks.active_left_panel.clone();
     let title = ws
         .extensions
-        .panel_by_id(active_id)
-        .map_or("扩展面板", |p| p.title.as_str());
+        .panel_by_id(&active_id)
+        .map_or("扩展".to_string(), |p| p.title.clone());
+
+    let mut hdr_right_x = panel_x + panel_w - 8.0;
+    if active_id == "onetext.extensions" {
+        hdr_right_x = draw_pill_button(
+            layer,
+            shaper,
+            theme,
+            ui_style,
+            hdr_right_x,
+            (main_y + (hdr_h - 22.0) * 0.5).round(),
+            22.0,
+            "刷新",
+            false,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::ReloadPlugins,
+            &mut out.hit_regions,
+        ) - 6.0;
+    } else if active_id == "onetext.maven" {
+        hdr_right_x = draw_pill_button(
+            layer,
+            shaper,
+            theme,
+            ui_style,
+            hdr_right_x,
+            (main_y + (hdr_h - 22.0) * 0.5).round(),
+            22.0,
+            "打开终端",
+            false,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::OpenNativeTerminal(None),
+            &mut out.hit_regions,
+        ) - 6.0;
+    }
 
     shaper.shape_styled(
-        title,
+        &title,
         ui_bold_style,
         panel_x + 12.0,
         main_y,
         hdr_h,
         panel_x + 6.0,
-        panel_x + panel_w - 10.0,
+        hdr_right_x,
         TAB_SPACES,
         theme.fg_secondary,
         &mut layer.mono_glyphs,
@@ -241,7 +285,7 @@ pub fn render_extensible_left_panel(
         theme.border_hairline,
     ));
 
-    match active_id {
+    match active_id.as_str() {
         "onetext.search" => render_search_left_panel(
             ws,
             theme,
@@ -256,7 +300,7 @@ pub fn render_extensible_left_panel(
             layer,
             out,
         ),
-        "onetext.extensions" => render_extensions_manager_panel(
+        "onetext.extensions" => render_vscode_marketplace_list(
             ws,
             theme,
             shaper,
@@ -271,23 +315,497 @@ pub fn render_extensible_left_panel(
             layer,
             out,
         ),
-        _ => {
-            if let Some(desc) = ws.extensions.panel_by_id(active_id) {
-                render_plugin_slot_card(
+        "onetext.maven" => render_maven_left_panel(
+            ws,
+            theme,
+            shaper,
+            ui_style,
+            ui_bold_style,
+            panel_x,
+            body_top,
+            main_y + main_h,
+            panel_w,
+            base_lh,
+            hud,
+            layer,
+            out,
+        ),
+        other => {
+            if let Some(desc) = ws.extensions.panel_by_id(other) {
+                render_generic_plugin_view(
                     desc,
                     theme,
                     shaper,
                     ui_style,
                     ui_bold_style,
-                    Rect::new(panel_x + 10.0, body_top + 12.0, (panel_w - 21.0).max(80.0), 196.0),
+                    Rect::new(panel_x + 10.0, body_top + 10.0, (panel_w - 21.0).max(80.0), 120.0),
                     base_lh,
-                    true,
-                    hud,
                     layer,
-                    out,
                 );
             }
         }
+    }
+}
+
+/// VS Code-style clean Extensions Marketplace list:
+/// `[Logo Badge]` + `Short Name` + `Concise 1-Line Summary` + `[安装]` / `已安装` / `内置`.
+/// Clicking any item opens its full Plugin Detail Tab in the center editor area!
+#[allow(clippy::too_many_arguments)]
+fn render_vscode_marketplace_list(
+    ws: &Workspace,
+    theme: &Theme,
+    shaper: &mut TextShaper,
+    ui_style: TextStyle,
+    ui_bold: TextStyle,
+    panel_x: f32,
+    body_top: f32,
+    max_y: f32,
+    panel_w: f32,
+    base_lh: f32,
+    hud: &TelemetryHud,
+    layer: &mut RenderLayer,
+    out: &mut FrameUiOutput,
+) {
+    let row_x = panel_x + 6.0;
+    let row_w = (panel_w - 13.0).max(96.0);
+    let row_h = (base_lh * 2.55).round().max(58.0);
+    let mut y = body_top + 6.0;
+    let selected_id = ws.extensions.selected_marketplace_id.as_deref();
+
+    for plug in ws.extensions.marketplace_plugins() {
+        if y + row_h > max_y - 4.0 {
+            break;
+        }
+        let row_r = Rect::new(row_x, y, row_w, row_h);
+        let hov = row_r.contains(hud.mouse_x, hud.mouse_y);
+        let is_sel = selected_id == Some(plug.id.as_str());
+
+        if is_sel || hov {
+            layer.bg_quads.push(QuadInstance::rounded(
+                row_r.x,
+                row_r.y,
+                row_r.w,
+                row_r.h,
+                6.0,
+                if is_sel {
+                    theme.bg_selected
+                } else {
+                    theme.bg_hover
+                },
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+        }
+
+        // Row click opens the Plugin Detail Page in the center editor area (pushed BEFORE `[安装]` pill!)
+        out.hit_regions
+            .push((row_r, UiAction::OpenPluginDetail(plug.id.clone())));
+
+        // 1. Plugin Logo Tile (`34x34`)
+        let logo_sz = 34.0f32;
+        let logo_x = row_r.x + 8.0;
+        let logo_y = (row_r.y + (row_r.h - logo_sz) * 0.5).round();
+        let brand = Rgba::from_hex(plug.accent_hex, 1.0);
+        layer.bg_quads.push(QuadInstance::rounded(
+            logo_x,
+            logo_y,
+            logo_sz,
+            logo_sz,
+            7.0,
+            brand.with_alpha(0.16),
+            1.0,
+            brand.with_alpha(0.45),
+        ));
+        draw_icon(
+            layer,
+            VectorIcon::from_activity(plug.icon),
+            logo_x + 8.0,
+            logo_y + 8.0,
+            18.0,
+            brand,
+        );
+
+        // 2. Right-side compact status badge or clickable `[安装]` button
+        let badge_right = row_r.x + row_r.w - 8.0;
+        let badge_y = row_r.y + 7.0;
+        let badge_h = 20.0;
+        let title_limit_x = if !plug.installed {
+            let install_lbl = "安装";
+            let itw = shaper.x_offset_for_styled_byte(
+                install_lbl,
+                ui_style,
+                install_lbl.len(),
+                TAB_SPACES,
+            );
+            let iw = (itw + 16.0).round();
+            let btn_r = Rect::new(badge_right - iw, badge_y, iw, badge_h);
+            let btn_hov = btn_r.contains(hud.mouse_x, hud.mouse_y);
+            layer.fg_quads.push(QuadInstance::rounded(
+                btn_r.x,
+                btn_r.y,
+                btn_r.w,
+                btn_r.h,
+                4.0,
+                if btn_hov {
+                    Rgba::from_hex(0x2563EB, 1.0)
+                } else {
+                    Rgba::from_hex(0x1D4ED8, 0.92)
+                },
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+            shaper.shape_styled(
+                install_lbl,
+                ui_style,
+                btn_r.x + 8.0,
+                btn_r.y,
+                btn_r.h,
+                btn_r.x,
+                btn_r.x + btn_r.w,
+                TAB_SPACES,
+                Rgba::WHITE,
+                &mut layer.fg_mono_glyphs,
+                &mut layer.color_glyphs,
+            );
+            out.hit_regions
+                .push((btn_r, UiAction::InstallPlugin(plug.id.clone())));
+            btn_r.x - 6.0
+        } else {
+            let tag = if plug.builtin { "内置" } else { "已安装" };
+            let ttw = shaper.x_offset_for_styled_byte(tag, ui_style, tag.len(), TAB_SPACES);
+            let tw = (ttw + 12.0).round();
+            let tag_x = badge_right - tw;
+            let tag_col = if plug.builtin {
+                theme.success
+            } else {
+                theme.accent
+            };
+            layer.bg_quads.push(QuadInstance::rounded(
+                tag_x,
+                badge_y,
+                tw,
+                badge_h,
+                4.0,
+                tag_col.with_alpha(0.14),
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+            shaper.shape_styled(
+                tag,
+                ui_style,
+                tag_x + 6.0,
+                badge_y,
+                badge_h,
+                tag_x,
+                tag_x + tw,
+                TAB_SPACES,
+                tag_col,
+                &mut layer.mono_glyphs,
+                &mut layer.color_glyphs,
+            );
+            tag_x - 6.0
+        };
+
+        // 3. Short Plugin Name + Cleanly Ellipsized 1-Line Description
+        let text_x = logo_x + logo_sz + 10.0;
+        let name_fit = fit_text_ellipsis(shaper, &plug.name, ui_bold, (title_limit_x - text_x).max(24.0));
+        shaper.shape_styled(
+            &name_fit,
+            ui_bold,
+            text_x,
+            row_r.y + 6.0,
+            base_lh,
+            text_x,
+            title_limit_x,
+            TAB_SPACES,
+            theme.fg_primary,
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+
+        let desc_max_w = (row_r.x + row_r.w - 8.0 - text_x).max(32.0);
+        let desc_fit = fit_text_ellipsis(shaper, &plug.summary, ui_style, desc_max_w);
+        shaper.shape_styled(
+            &desc_fit,
+            ui_style,
+            text_x,
+            row_r.y + 7.0 + base_lh,
+            base_lh,
+            text_x,
+            row_r.x + row_r.w - 6.0,
+            TAB_SPACES,
+            theme.fg_secondary,
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+
+        // Subtle separator hairline between Marketplace items
+        layer.bg_quads.push(QuadInstance::solid(
+            row_r.x + 8.0,
+            row_r.y + row_r.h + 1.0,
+            row_r.w - 16.0,
+            1.0,
+            theme.border_hairline.with_alpha(0.55),
+        ));
+
+        y += row_h + 4.0;
+    }
+}
+
+/// Left `Maven` Plugin Panel (`slot = "left"`): discovers `pom.xml` modules & runs lifecycle goals in Bottom `Terminal`!
+#[allow(clippy::too_many_arguments)]
+fn render_maven_left_panel(
+    ws: &Workspace,
+    theme: &Theme,
+    shaper: &mut TextShaper,
+    ui_style: TextStyle,
+    ui_bold: TextStyle,
+    panel_x: f32,
+    body_top: f32,
+    max_y: f32,
+    panel_w: f32,
+    base_lh: f32,
+    hud: &TelemetryHud,
+    layer: &mut RenderLayer,
+    out: &mut FrameUiOutput,
+) {
+    let modules = discover_maven_modules(ws.file_tree.projects());
+    let row_h = (base_lh * 1.24).round().max(26.0);
+    let mut y = body_top + 8.0;
+    let x = panel_x + 8.0;
+    let w = (panel_w - 17.0).max(80.0);
+
+    if modules.is_empty() {
+        let fallback_dir = ws.active_working_dir();
+        let hint = fit_text_ellipsis(
+            shaper,
+            &format!("当前目录: {} (未检出 pom.xml)", short_dir(&fallback_dir)),
+            ui_style,
+            w - 8.0,
+        );
+        shaper.shape_styled(
+            &hint,
+            ui_style,
+            x + 4.0,
+            y,
+            base_lh,
+            x,
+            x + w,
+            TAB_SPACES,
+            theme.fg_muted,
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+        y += base_lh + 8.0;
+
+        render_maven_goal_list(
+            &short_dir(&fallback_dir),
+            &fallback_dir,
+            true,
+            theme,
+            shaper,
+            ui_style,
+            ui_bold,
+            x,
+            &mut y,
+            max_y,
+            w,
+            row_h,
+            hud,
+            layer,
+            out,
+        );
+        return;
+    }
+
+    for module in modules {
+        if y + row_h > max_y - 8.0 {
+            break;
+        }
+        render_maven_goal_list(
+            &module.display_name,
+            &module.dir,
+            false,
+            theme,
+            shaper,
+            ui_style,
+            ui_bold,
+            x,
+            &mut y,
+            max_y,
+            w,
+            row_h,
+            hud,
+            layer,
+            out,
+        );
+        y += 6.0;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_maven_goal_list(
+    module_title: &str,
+    dir: &std::path::Path,
+    include_version_check: bool,
+    theme: &Theme,
+    shaper: &mut TextShaper,
+    ui_style: TextStyle,
+    ui_bold: TextStyle,
+    x: f32,
+    y: &mut f32,
+    max_y: f32,
+    w: f32,
+    row_h: f32,
+    hud: &TelemetryHud,
+    layer: &mut RenderLayer,
+    out: &mut FrameUiOutput,
+) {
+    // Module Header
+    layer.bg_quads.push(QuadInstance::rounded(
+        x,
+        *y,
+        w,
+        row_h,
+        5.0,
+        Rgba::from_hex(0x161D2A, 1.0),
+        0.0,
+        Rgba::TRANSPARENT,
+    ));
+    draw_icon(
+        layer,
+        VectorIcon::Maven,
+        x + 8.0,
+        (*y + (row_h - 14.0) * 0.5).round(),
+        14.0,
+        Rgba::from_hex(0xF97316, 1.0),
+    );
+    let hdr_txt = fit_text_ellipsis(
+        shaper,
+        &format!("{module_title} · Lifecycle"),
+        ui_bold,
+        (w - 32.0).max(24.0),
+    );
+    shaper.shape_styled(
+        &hdr_txt,
+        ui_bold,
+        x + 27.0,
+        *y,
+        row_h,
+        x + 24.0,
+        x + w - 6.0,
+        TAB_SPACES,
+        theme.fg_primary,
+        &mut layer.mono_glyphs,
+        &mut layer.color_glyphs,
+    );
+    *y += row_h + 3.0;
+
+    if include_version_check && *y + row_h <= max_y {
+        let vr = Rect::new(x + 6.0, *y, w - 6.0, row_h);
+        let vhov = vr.contains(hud.mouse_x, hud.mouse_y);
+        if vhov {
+            layer.bg_quads.push(QuadInstance::rounded(
+                vr.x,
+                vr.y,
+                vr.w,
+                vr.h,
+                5.0,
+                theme.bg_hover,
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+        }
+        draw_icon(
+            layer,
+            VectorIcon::Terminal,
+            vr.x + 8.0,
+            (vr.y + (row_h - 13.0) * 0.5).round(),
+            13.0,
+            theme.success,
+        );
+        shaper.shape_styled(
+            "mvn -v (检查 Maven 环境)",
+            ui_style,
+            vr.x + 26.0,
+            vr.y,
+            row_h,
+            vr.x + 24.0,
+            vr.x + vr.w - 6.0,
+            TAB_SPACES,
+            if vhov {
+                theme.fg_primary
+            } else {
+                theme.fg_secondary
+            },
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+        out.hit_regions.push((
+            vr,
+            UiAction::RunMavenGoal {
+                dir: dir.to_path_buf(),
+                goal: "-v".into(),
+            },
+        ));
+        *y += row_h + 1.0;
+    }
+
+    for goal in MAVEN_LIFECYCLE_GOALS {
+        if *y + row_h > max_y - 4.0 {
+            break;
+        }
+        let gr = Rect::new(x + 6.0, *y, w - 6.0, row_h);
+        let ghov = gr.contains(hud.mouse_x, hud.mouse_y);
+        if ghov {
+            layer.bg_quads.push(QuadInstance::rounded(
+                gr.x,
+                gr.y,
+                gr.w,
+                gr.h,
+                5.0,
+                theme.bg_hover,
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+        }
+        draw_icon(
+            layer,
+            VectorIcon::ChevronRight,
+            gr.x + 8.0,
+            (gr.y + (row_h - 11.0) * 0.5).round(),
+            11.0,
+            if ghov {
+                Rgba::from_hex(0xF97316, 1.0)
+            } else {
+                theme.fg_muted
+            },
+        );
+        shaper.shape_styled(
+            goal,
+            if ghov { ui_bold } else { ui_style },
+            gr.x + 24.0,
+            gr.y,
+            row_h,
+            gr.x + 22.0,
+            gr.x + gr.w - 6.0,
+            TAB_SPACES,
+            if ghov {
+                theme.fg_primary
+            } else {
+                theme.fg_secondary
+            },
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+        out.hit_regions.push((
+            gr,
+            UiAction::RunMavenGoal {
+                dir: dir.to_path_buf(),
+                goal: goal.to_string(),
+            },
+        ));
+        *y += row_h + 1.0;
     }
 }
 
@@ -314,7 +832,7 @@ fn render_search_left_panel(
         cx,
         cy,
         cw,
-        142.0,
+        134.0,
         8.0,
         Rgba::from_hex(0x161B26, 1.0),
         1.0,
@@ -323,7 +841,12 @@ fn render_search_left_panel(
 
     let proj_n = ws.file_tree.projects().len();
     let files_n = ws.file_tree.multi_project_files().len();
-    let summary = format!("已索引 {proj_n} 个项目 · {files_n} 个文件");
+    let summary = fit_text_ellipsis(
+        shaper,
+        &format!("已索引 {proj_n} 个项目 · {files_n} 个文件"),
+        ui_style,
+        cw - 20.0,
+    );
     shaper.shape_styled(
         &summary,
         ui_style,
@@ -338,13 +861,13 @@ fn render_search_left_panel(
         &mut layer.color_glyphs,
     );
 
-    draw_full_width_action_btn(
+    draw_full_width_btn(
         layer,
         shaper,
         theme,
         ui_bold,
-        Rect::new(cx + 10.0, cy + 44.0, cw - 20.0, 30.0),
-        "跨项目模糊搜文件 (Ctrl+P)",
+        Rect::new(cx + 10.0, cy + 44.0, cw - 20.0, 28.0),
+        "模糊搜文件 (Ctrl+P)",
         true,
         hud.mouse_x,
         hud.mouse_y,
@@ -352,13 +875,13 @@ fn render_search_left_panel(
         &mut out.hit_regions,
     );
 
-    draw_full_width_action_btn(
+    draw_full_width_btn(
         layer,
         shaper,
         theme,
         ui_style,
-        Rect::new(cx + 10.0, cy + 84.0, cw - 20.0, 28.0),
-        "当前文档内查找 (Ctrl+F)",
+        Rect::new(cx + 10.0, cy + 80.0, cw - 20.0, 28.0),
+        "页内查找 (Ctrl+F)",
         false,
         hud.mouse_x,
         hud.mouse_y,
@@ -367,183 +890,8 @@ fn render_search_left_panel(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_extensions_manager_panel(
-    ws: &Workspace,
-    theme: &Theme,
-    shaper: &mut TextShaper,
-    ui_style: TextStyle,
-    ui_bold: TextStyle,
-    panel_x: f32,
-    body_top: f32,
-    max_y: f32,
-    panel_w: f32,
-    base_lh: f32,
-    hud: &TelemetryHud,
-    layer: &mut RenderLayer,
-    out: &mut FrameUiOutput,
-) {
-    let cx = panel_x + 10.0;
-    let cw = (panel_w - 21.0).max(80.0);
-    let mut y = body_top + 10.0;
-
-    // 1. Multi-Zone Dock Slots Quick Controller Card
-    let dock_card_h = 136.0;
-    layer.bg_quads.push(QuadInstance::rounded(
-        cx,
-        y,
-        cw,
-        dock_card_h,
-        8.0,
-        Rgba::from_hex(0x161B26, 1.0),
-        1.0,
-        theme.border_hairline,
-    ));
-    shaper.shape_styled(
-        "四分区扩展停靠槽预览",
-        ui_bold,
-        cx + 10.0,
-        y + 7.0,
-        base_lh,
-        cx,
-        cx + cw - 8.0,
-        TAB_SPACES,
-        theme.fg_primary,
-        &mut layer.mono_glyphs,
-        &mut layer.color_glyphs,
-    );
-
-    draw_full_width_action_btn(
-        layer,
-        shaper,
-        theme,
-        ui_style,
-        Rect::new(cx + 8.0, y + 34.0, cw - 16.0, 27.0),
-        if ws.docks.bottom_visible {
-            "隐藏底部终端/输出槽 (Ctrl+J)"
-        } else {
-            "打开底部终端/输出槽 (Ctrl+J)"
-        },
-        ws.docks.bottom_visible,
-        hud.mouse_x,
-        hud.mouse_y,
-        UiAction::ToggleBottomDock,
-        &mut out.hit_regions,
-    );
-
-    draw_full_width_action_btn(
-        layer,
-        shaper,
-        theme,
-        ui_style,
-        Rect::new(cx + 8.0, y + 67.0, cw - 16.0, 27.0),
-        if ws.docks.right_visible {
-            "隐藏右侧浏览器扩展槽 (Ctrl+Alt+B)"
-        } else {
-            "打开右侧浏览器扩展槽 (Ctrl+Alt+B)"
-        },
-        ws.docks.right_visible,
-        hud.mouse_x,
-        hud.mouse_y,
-        UiAction::ToggleRightDock,
-        &mut out.hit_regions,
-    );
-
-    draw_full_width_action_btn(
-        layer,
-        shaper,
-        theme,
-        ui_style,
-        Rect::new(cx + 8.0, y + 100.0, cw - 16.0, 26.0),
-        "重扫外部插件目录 (plugins/*.toml)",
-        false,
-        hud.mouse_x,
-        hud.mouse_y,
-        UiAction::ReloadPlugins,
-        &mut out.hit_regions,
-    );
-
-    y += dock_card_h + 10.0;
-
-    // 2. Installed Built-in Modules & Discovered External `plugin.toml` Extensions
-    let plugins_dir_hint = ws
-        .extensions
-        .plugins_dir()
-        .map(|p| format!("插件目录: {}", p.display()))
-        .unwrap_or_else(|| "插件目录: ~/.config/onetext/plugins".into());
-    shaper.shape_styled(
-        &plugins_dir_hint,
-        ui_style,
-        cx + 2.0,
-        y,
-        base_lh,
-        cx,
-        cx + cw,
-        TAB_SPACES,
-        theme.fg_muted,
-        &mut layer.mono_glyphs,
-        &mut layer.color_glyphs,
-    );
-    y += base_lh + 6.0;
-
-    let item_h = (base_lh * 2.35).round().max(52.0);
-    for plug in ws.extensions.plugins() {
-        if y + item_h > max_y - 4.0 {
-            break;
-        }
-        layer.bg_quads.push(QuadInstance::rounded(
-            cx,
-            y,
-            cw,
-            item_h,
-            7.0,
-            Rgba::from_hex(0x151A24, 0.95),
-            1.0,
-            if plug.builtin {
-                theme.border_hairline
-            } else {
-                theme.accent_border
-            },
-        ));
-
-        let tag = if plug.builtin { "[内置]" } else { "[外部]" };
-        let header = format!("{tag} {} v{}", plug.name, plug.version);
-        shaper.shape_styled(
-            &header,
-            ui_bold,
-            cx + 9.0,
-            y + 4.0,
-            base_lh,
-            cx + 6.0,
-            cx + cw - 8.0,
-            TAB_SPACES,
-            if plug.builtin {
-                theme.fg_primary
-            } else {
-                theme.accent
-            },
-            &mut layer.mono_glyphs,
-            &mut layer.color_glyphs,
-        );
-        shaper.shape_styled(
-            &plug.description,
-            ui_style,
-            cx + 9.0,
-            y + 4.0 + base_lh,
-            base_lh,
-            cx + 6.0,
-            cx + cw - 8.0,
-            TAB_SPACES,
-            theme.fg_secondary,
-            &mut layer.mono_glyphs,
-            &mut layer.color_glyphs,
-        );
-        y += item_h + 6.0;
-    }
-}
-
-/// Renders the collapsible Bottom Panel Dock (`Ctrl+J`, below Center Editor Grid)
-/// for Terminal PTY, Maven/Cargo Build Output, and external `slot = "bottom"` plugins.
+/// Renders the Bottom Panel Dock (`Ctrl+J`, below Center Editor Grid)
+/// hosting the built-in cross-platform **`Terminal`** plugin (and any external `slot = "bottom"` plugins).
 #[allow(clippy::too_many_arguments)]
 pub fn render_bottom_dock(
     ws: &Workspace,
@@ -563,7 +911,7 @@ pub fn render_bottom_dock(
         rect.y,
         rect.w,
         rect.h,
-        Rgba::from_hex(0x11151E, 1.0),
+        Rgba::from_hex(0x0E121A, 1.0),
     ));
     layer.fg_quads.push(QuadInstance::solid(
         rect.x,
@@ -573,7 +921,7 @@ pub fn render_bottom_dock(
         theme.border_hairline,
     ));
 
-    let strip_h = (base_lh + 10.0).round().max(28.0);
+    let strip_h = (base_lh + 10.0).round().max(30.0);
     layer.bg_quads.push(QuadInstance::solid(
         rect.x,
         rect.y + 1.0,
@@ -609,39 +957,62 @@ pub fn render_bottom_dock(
         &mut out.hit_regions,
     );
 
+    let mut right_ctrl_x = close_rect.x - 8.0;
+    if ws.docks.active_bottom_panel == "onetext.terminal" {
+        let btn_h = (strip_h - 8.0).max(20.0);
+        let btn_y = (rect.y + (strip_h - btn_h) * 0.5).round();
+        right_ctrl_x = draw_pill_button(
+            layer,
+            shaper,
+            theme,
+            ui_style,
+            right_ctrl_x,
+            btn_y,
+            btn_h,
+            "清空",
+            false,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::ClearTerminalOutput,
+            &mut out.hit_regions,
+        ) - 6.0;
+
+        right_ctrl_x = draw_pill_button(
+            layer,
+            shaper,
+            theme,
+            ui_bold_style,
+            right_ctrl_x,
+            btn_y,
+            btn_h,
+            "打开本地系统终端",
+            true,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::OpenNativeTerminal(None),
+            &mut out.hit_regions,
+        ) - 10.0;
+    }
+
     let mut tx = rect.x + 10.0;
     for panel in ws.extensions.panels_for_slot(DockSlot::BottomPanel) {
-        if tx + 80.0 > close_rect.x {
+        if tx + 80.0 > right_ctrl_x {
             break;
         }
         let tw = shaper.x_offset_for_styled_byte(&panel.title, ui_style, panel.title.len(), TAB_SPACES);
-        let tab_w = (tw + 34.0).round();
+        let tab_w = (tw + 32.0).round();
         let tab_r = Rect::new(tx, rect.y + 2.0, tab_w, strip_h - 2.0);
         let is_cur = ws.docks.active_bottom_panel == panel.id;
-        let hov = tab_r.contains(hud.mouse_x, hud.mouse_y);
 
-        if hov && !is_cur {
-            layer.bg_quads.push(QuadInstance::rounded(
-                tab_r.x,
-                tab_r.y + 2.0,
-                tab_r.w,
-                tab_r.h - 4.0,
-                4.0,
-                theme.bg_hover,
-                0.0,
-                Rgba::TRANSPARENT,
-            ));
-        }
         if is_cur {
             layer.fg_quads.push(QuadInstance::solid(
-                tab_r.x + 6.0,
+                tab_r.x + 5.0,
                 rect.y + strip_h - 2.0,
-                tab_r.w - 12.0,
+                tab_r.w - 10.0,
                 2.0,
                 theme.accent,
             ));
         }
-
         draw_icon(
             layer,
             VectorIcon::from_activity(panel.icon),
@@ -649,7 +1020,7 @@ pub fn render_bottom_dock(
             (tab_r.y + (tab_r.h - 13.0) * 0.5).round(),
             13.0,
             if is_cur {
-                theme.accent
+                theme.success
             } else {
                 theme.fg_muted
             },
@@ -673,30 +1044,190 @@ pub fn render_bottom_dock(
         );
         out.hit_regions
             .push((tab_r, UiAction::SelectBottomPanel(panel.id.clone())));
-        tx += tab_w + 4.0;
+        tx += tab_w + 8.0;
     }
 
-    if let Some(active) = ws.extensions.panel_by_id(&ws.docks.active_bottom_panel) {
-        let body_y = rect.y + strip_h + 10.0;
-        let body_h = (rect.h - strip_h - 18.0).max(46.0);
-        render_plugin_slot_card(
+    if ws.docks.active_bottom_panel == "onetext.terminal" {
+        // Show detected OS & Terminal right next to the `Terminal` tab!
+        if right_ctrl_x - tx > 90.0 {
+            let env = &ws.terminal.env;
+            let badge = fit_text_ellipsis(
+                shaper,
+                &format!(
+                    "{} · 本地终端: {} · Shell: {}",
+                    env.os_label, env.native_terminal_label, env.shell_label
+                ),
+                ui_style,
+                right_ctrl_x - tx - 8.0,
+            );
+            shaper.shape_styled(
+                &badge,
+                ui_style,
+                tx + 4.0,
+                rect.y + 1.0,
+                strip_h,
+                tx,
+                right_ctrl_x,
+                TAB_SPACES,
+                theme.fg_muted,
+                &mut layer.mono_glyphs,
+                &mut layer.color_glyphs,
+            );
+        }
+
+        render_terminal_body(
+            ws,
+            theme,
+            shaper,
+            ui_style,
+            ui_bold_style,
+            Rect::new(
+                rect.x,
+                rect.y + strip_h + 1.0,
+                rect.w,
+                (rect.h - strip_h - 1.0).max(40.0),
+            ),
+            base_lh,
+            hud,
+            layer,
+            out,
+        );
+    } else if let Some(active) = ws.extensions.panel_by_id(&ws.docks.active_bottom_panel) {
+        render_generic_plugin_view(
             active,
             theme,
             shaper,
             ui_style,
             ui_bold_style,
-            Rect::new(rect.x + 12.0, body_y, (rect.w - 24.0).max(100.0), body_h),
+            Rect::new(
+                rect.x + 12.0,
+                rect.y + strip_h + 10.0,
+                (rect.w - 24.0).max(80.0),
+                (rect.h - strip_h - 20.0).max(44.0),
+            ),
             base_lh,
-            false,
-            hud,
             layer,
-            out,
         );
     }
 }
 
-/// Renders the collapsible Right Auxiliary Dock (`Ctrl+Alt+B`, right of Center Editor Grid)
-/// for Embedded WebView Browser, Outline, AI Copilot, and external `slot = "right"` plugins.
+#[allow(clippy::too_many_arguments)]
+fn render_terminal_body(
+    ws: &Workspace,
+    theme: &Theme,
+    shaper: &mut TextShaper,
+    ui_style: TextStyle,
+    ui_bold: TextStyle,
+    area: Rect,
+    base_lh: f32,
+    hud: &TelemetryHud,
+    layer: &mut RenderLayer,
+    out: &mut FrameUiOutput,
+) {
+    let mono_style = TextStyle::mono((base_lh * 0.62).clamp(11.5, 16.0));
+    let input_bar_h = (base_lh + 10.0).round().max(28.0);
+    let log_h = (area.h - input_bar_h - 8.0).max(18.0);
+    let line_h = (base_lh * 0.96).round().max(17.0);
+    let max_lines = (log_h / line_h).floor().max(1.0) as usize;
+
+    let lines = &ws.terminal.output_lines;
+    let start_idx = lines.len().saturating_sub(max_lines);
+    for (i, line) in lines[start_idx..].iter().enumerate() {
+        let ly = area.y + 4.0 + (i as f32) * line_h;
+        let is_prompt = line.starts_with("$ ") || line.contains(" $ ");
+        let is_meta = line.starts_with("[Terminal]");
+        shaper.shape_styled(
+            line,
+            mono_style,
+            area.x + 12.0,
+            ly,
+            line_h,
+            area.x + 8.0,
+            area.x + area.w - 12.0,
+            TAB_SPACES,
+            if is_meta {
+                theme.success
+            } else if is_prompt {
+                theme.accent
+            } else {
+                theme.fg_primary
+            },
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+    }
+
+    // Bottom interactive command input box
+    let input_y = area.y + area.h - input_bar_h - 3.0;
+    let run_rx = draw_pill_button(
+        layer,
+        shaper,
+        theme,
+        ui_bold,
+        area.x + area.w - 10.0,
+        input_y + 2.0,
+        input_bar_h - 4.0,
+        if ws.terminal.running { "运行中..." } else { "执行" },
+        !ws.terminal.input_line.trim().is_empty(),
+        hud.mouse_x,
+        hud.mouse_y,
+        UiAction::SubmitTerminalCommand,
+        &mut out.hit_regions,
+    ) - 8.0;
+
+    let box_r = Rect::new(area.x + 10.0, input_y + 1.0, (run_rx - area.x - 10.0).max(80.0), input_bar_h - 2.0);
+    let focused = ws.terminal.input_focused;
+    layer.bg_quads.push(QuadInstance::rounded(
+        box_r.x,
+        box_r.y,
+        box_r.w,
+        box_r.h,
+        5.0,
+        theme.bg_input,
+        1.0,
+        if focused {
+            theme.accent_border
+        } else {
+            theme.border_hairline
+        },
+    ));
+
+    let cwd = ws.active_working_dir();
+    let prompt_str = if focused {
+        format!("{} $ {}▏", short_dir(&cwd), ws.terminal.input_line)
+    } else if ws.terminal.input_line.is_empty() {
+        format!(
+            "{} $ 点击此处输入命令并按 Enter 执行，或点击右上角「打开本地系统终端」",
+            short_dir(&cwd)
+        )
+    } else {
+        format!("{} $ {}", short_dir(&cwd), ws.terminal.input_line)
+    };
+    shaper.shape_styled(
+        &prompt_str,
+        if focused || !ws.terminal.input_line.is_empty() {
+            mono_style
+        } else {
+            ui_style
+        },
+        box_r.x + 10.0,
+        box_r.y,
+        box_r.h,
+        box_r.x + 6.0,
+        box_r.x + box_r.w - 8.0,
+        TAB_SPACES,
+        if focused || !ws.terminal.input_line.is_empty() {
+            theme.fg_primary
+        } else {
+            theme.fg_muted
+        },
+        &mut layer.mono_glyphs,
+        &mut layer.color_glyphs,
+    );
+    out.hit_regions.push((box_r, UiAction::FocusTerminalInput));
+}
+
+/// Renders the Right Auxiliary Dock whenever an installed plugin declares `slot = "right"`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_right_dock(
     ws: &Workspace,
@@ -757,14 +1288,13 @@ pub fn render_right_dock(
 
     let mut tx = rect.x + 8.0;
     for panel in ws.extensions.panels_for_slot(DockSlot::RightAuxiliary) {
-        if tx + 70.0 > close_rect.x {
+        if tx + 64.0 > close_rect.x {
             break;
         }
         let tw = shaper.x_offset_for_styled_byte(&panel.title, ui_style, panel.title.len(), TAB_SPACES);
-        let tab_w = (tw + 30.0).min((close_rect.x - tx - 4.0).max(60.0));
+        let tab_w = (tw + 28.0).min((close_rect.x - tx - 4.0).max(56.0));
         let tab_r = Rect::new(tx, rect.y + 2.0, tab_w, strip_h - 2.0);
         let is_cur = ws.docks.active_right_panel == panel.id;
-
         if is_cur {
             layer.fg_quads.push(QuadInstance::solid(
                 tab_r.x + 4.0,
@@ -809,7 +1339,7 @@ pub fn render_right_dock(
     }
 
     if let Some(active) = ws.extensions.panel_by_id(&ws.docks.active_right_panel) {
-        render_plugin_slot_card(
+        render_generic_plugin_view(
             active,
             theme,
             shaper,
@@ -819,19 +1349,16 @@ pub fn render_right_dock(
                 rect.x + 10.0,
                 rect.y + strip_h + 12.0,
                 (rect.w - 20.0).max(80.0),
-                196.0,
+                120.0,
             ),
             base_lh,
-            true,
-            hud,
             layer,
-            out,
         );
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_plugin_slot_card(
+fn render_generic_plugin_view(
     panel: &PanelDescriptor,
     theme: &Theme,
     shaper: &mut TextShaper,
@@ -839,10 +1366,7 @@ fn render_plugin_slot_card(
     ui_bold: TextStyle,
     card: Rect,
     base_lh: f32,
-    show_ext_btn: bool,
-    hud: &TelemetryHud,
     layer: &mut RenderLayer,
-    out: &mut FrameUiOutput,
 ) {
     layer.bg_quads.push(QuadInstance::rounded(
         card.x,
@@ -854,7 +1378,6 @@ fn render_plugin_slot_card(
         1.0,
         theme.border_hairline,
     ));
-
     draw_icon(
         layer,
         VectorIcon::from_activity(panel.icon),
@@ -876,31 +1399,12 @@ fn render_plugin_slot_card(
         &mut layer.mono_glyphs,
         &mut layer.color_glyphs,
     );
-
-    let host_meta = if panel.builtin {
-        format!("扩展槽已就绪 · Provider: {} (微内核预留槽)", panel.plugin_id)
-    } else {
-        format!("已加载外部插件 · ID: {} (plugin.toml)", panel.plugin_id)
-    };
+    let desc_fit = fit_text_ellipsis(shaper, &panel.description, ui_style, card.w - 24.0);
     shaper.shape_styled(
-        &host_meta,
+        &desc_fit,
         ui_style,
         card.x + 12.0,
-        card.y + 12.0 + base_lh,
-        base_lh,
-        card.x + 8.0,
-        card.x + card.w - 10.0,
-        TAB_SPACES,
-        theme.accent,
-        &mut layer.mono_glyphs,
-        &mut layer.color_glyphs,
-    );
-
-    shaper.shape_styled(
-        &panel.description,
-        ui_style,
-        card.x + 12.0,
-        card.y + 16.0 + base_lh * 2.0,
+        card.y + 14.0 + base_lh,
         base_lh,
         card.x + 8.0,
         card.x + card.w - 10.0,
@@ -909,42 +1413,10 @@ fn render_plugin_slot_card(
         &mut layer.mono_glyphs,
         &mut layer.color_glyphs,
     );
-
-    if card.h >= 120.0 {
-        shaper.shape_styled(
-            "隔离机制: WASI 沙箱 / 独立子进程 JSON-RPC，零阻塞 120Hz 渲染",
-            ui_style,
-            card.x + 12.0,
-            card.y + 18.0 + base_lh * 3.0,
-            base_lh,
-            card.x + 8.0,
-            card.x + card.w - 10.0,
-            TAB_SPACES,
-            theme.fg_muted,
-            &mut layer.mono_glyphs,
-            &mut layer.color_glyphs,
-        );
-    }
-
-    if show_ext_btn && card.h >= 170.0 {
-        draw_full_width_action_btn(
-            layer,
-            shaper,
-            theme,
-            ui_style,
-            Rect::new(card.x + 10.0, card.y + card.h - 38.0, (card.w - 20.0).max(60.0), 28.0),
-            "打开扩展与插件管理 (Ctrl+Shift+X)",
-            false,
-            hud.mouse_x,
-            hud.mouse_y,
-            UiAction::SelectLeftActivity("onetext.extensions".into()),
-            &mut out.hit_regions,
-        );
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_full_width_action_btn(
+fn draw_full_width_btn(
     layer: &mut RenderLayer,
     shaper: &mut TextShaper,
     theme: &Theme,

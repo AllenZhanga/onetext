@@ -9,7 +9,8 @@ use onetext_gpu::{
     GpuRenderer, ImageDraw, ImageInstance, QuadInstance, RenderLayer, Rgba, TextShaper, TextStyle,
 };
 use onetext_workspace::{
-    DocumentViewKind, FileIconKind, TAB_SPACES, Workspace, classify_file_icon, format_file_size,
+    DockSlot, DocumentViewKind, FileIconKind, TAB_SPACES, Workspace, classify_file_icon,
+    format_file_size,
 };
 
 use crate::icons::{VectorIcon, draw_icon};
@@ -149,35 +150,39 @@ pub fn render_top_tab_bar(
         .active_doc()
         .is_some_and(|d| d.md_reveal_active_line_syntax);
 
-    let right_dock_btn = Rect::new(right_cursor_x - (btn_h + 2.0), btn_y, btn_h + 2.0, btn_h);
-    draw_icon_button(
-        chrome,
-        theme,
-        right_dock_btn,
-        VectorIcon::Globe,
-        ws.docks.right_visible,
-        false,
-        hud.mouse_x,
-        hud.mouse_y,
-        UiAction::ToggleRightDock,
-        &mut out.hit_regions,
-    );
-    right_cursor_x = right_dock_btn.x - 2.0;
+    if ws.extensions.has_panels_in_slot(DockSlot::RightAuxiliary) {
+        let right_dock_btn = Rect::new(right_cursor_x - (btn_h + 2.0), btn_y, btn_h + 2.0, btn_h);
+        draw_icon_button(
+            chrome,
+            theme,
+            right_dock_btn,
+            VectorIcon::RightDockPanel,
+            ws.docks.right_visible,
+            false,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::ToggleRightDock,
+            &mut out.hit_regions,
+        );
+        right_cursor_x = right_dock_btn.x - 2.0;
+    }
 
-    let bottom_dock_btn = Rect::new(right_cursor_x - (btn_h + 2.0), btn_y, btn_h + 2.0, btn_h);
-    draw_icon_button(
-        chrome,
-        theme,
-        bottom_dock_btn,
-        VectorIcon::Terminal,
-        ws.docks.bottom_visible,
-        false,
-        hud.mouse_x,
-        hud.mouse_y,
-        UiAction::ToggleBottomDock,
-        &mut out.hit_regions,
-    );
-    right_cursor_x = bottom_dock_btn.x - 2.0;
+    if ws.extensions.has_panels_in_slot(DockSlot::BottomPanel) {
+        let bottom_dock_btn = Rect::new(right_cursor_x - (btn_h + 2.0), btn_y, btn_h + 2.0, btn_h);
+        draw_icon_button(
+            chrome,
+            theme,
+            bottom_dock_btn,
+            VectorIcon::Terminal,
+            ws.docks.bottom_visible,
+            false,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::ToggleBottomDock,
+            &mut out.hit_regions,
+        );
+        right_cursor_x = bottom_dock_btn.x - 2.0;
+    }
 
     let split_btn = Rect::new(right_cursor_x - (btn_h + 4.0), btn_y, btn_h + 4.0, btn_h);
     draw_icon_button(
@@ -237,15 +242,27 @@ pub fn render_top_tab_bar(
         if tab_x + 86.0 > right_cursor_x {
             break;
         }
-        let (title, dirty, icon_kind) = ws.doc(tab_id).map_or_else(
-            || ("untitled".to_string(), false, FileIconKind::PlainText),
+        let (title, dirty, tab_icon) = ws.doc(tab_id).map_or_else(
+            || {
+                (
+                    "untitled".to_string(),
+                    false,
+                    VectorIcon::FileType(FileIconKind::PlainText),
+                )
+            },
             |d| {
-                let kind = match d.file_path.as_deref() {
-                    Some(p) => classify_file_icon(p),
-                    None if d.is_markdown() => FileIconKind::Markdown,
-                    None => FileIconKind::PlainText,
+                let icon = match &d.view_kind {
+                    DocumentViewKind::PluginDetail { .. } => VectorIcon::Extensions,
+                    _ => {
+                        let kind = match d.file_path.as_deref() {
+                            Some(p) => classify_file_icon(p),
+                            None if d.is_markdown() => FileIconKind::Markdown,
+                            None => FileIconKind::PlainText,
+                        };
+                        VectorIcon::FileType(kind)
+                    }
                 };
-                (d.title.clone(), d.dirty, kind)
+                (d.title.clone(), d.dirty, icon)
             },
         );
         let is_active = tab_id == active_doc_id;
@@ -287,7 +304,7 @@ pub fn render_top_tab_bar(
 
         draw_icon(
             chrome,
-            VectorIcon::FileType(icon_kind),
+            tab_icon,
             tab_rect.x + 8.0,
             (tab_rect.y + (tab_rect.h - 14.0) * 0.5).round(),
             14.0,
@@ -474,6 +491,17 @@ pub fn render_bottom_status_bar(
                     doc.title,
                     kind_label,
                     format_file_size(*file_size_bytes),
+                    notice_tag,
+                );
+            }
+            DocumentViewKind::PluginDetail { plugin_id } => {
+                let _ = write!(
+                    hud_scratch,
+                    "|  {} ({})  |  Frame {}us  |  Heap {:.1}MB{}",
+                    doc.title,
+                    plugin_id,
+                    hud.last_frame_us,
+                    hud.rss_mb,
                     notice_tag,
                 );
             }

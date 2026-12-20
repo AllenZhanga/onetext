@@ -96,7 +96,7 @@ pub enum UiAction {
     OpenContextMenu(f32, f32, ContextTarget),
     DismissOverlayMenu,
 
-    // Chrome, Activity Bar & 4-Zone Extensible Docks
+    // Chrome, Activity Bar, Marketplace, Terminal & Maven Plugins
     ToggleSidebar,
     SelectLeftActivity(String),
     ToggleBottomDock,
@@ -104,6 +104,18 @@ pub enum UiAction {
     ToggleRightDock,
     SelectRightPanel(String),
     ReloadPlugins,
+    OpenPluginDetail(String),
+    InstallPlugin(String),
+    UninstallPlugin(String),
+    OpenPluginPanel(String),
+    OpenNativeTerminal(Option<PathBuf>),
+    FocusTerminalInput,
+    SubmitTerminalCommand,
+    ClearTerminalOutput,
+    RunMavenGoal {
+        dir: PathBuf,
+        goal: String,
+    },
     FocusTab(DocId),
     CloseTab(DocId),
     NewUntitledTab,
@@ -179,6 +191,7 @@ pub enum UiAction {
     ExecuteSlashCommand(usize),
     PickFuzzyFile(PathBuf),
     SearchStep(bool),
+    SubmitModal,
     CloseModal,
 }
 
@@ -326,4 +339,30 @@ pub fn draw_icon_button(
     draw_icon(layer, icon, ix, iy, icon_sz, color);
     hit_regions.push((rect, action));
     hov
+}
+
+/// Truncates `text` cleanly at UTF-8 character boundaries with `"..."` so it fits within `max_w` pixels
+/// without ever slicing glyphs in half against a sidebar/card border.
+pub fn fit_text_ellipsis(
+    shaper: &mut TextShaper,
+    text: &str,
+    style: TextStyle,
+    max_w: f32,
+) -> String {
+    if max_w <= 18.0 || text.is_empty() {
+        return String::new();
+    }
+    let full_w = shaper.x_offset_for_styled_byte(text, style, text.len(), TAB_SPACES);
+    if full_w <= max_w {
+        return text.to_string();
+    }
+    let dots = "...";
+    let dots_w = shaper.x_offset_for_styled_byte(dots, style, dots.len(), TAB_SPACES);
+    let budget = (max_w - dots_w).max(4.0);
+    let cut_byte = shaper.byte_at_styled_x(text, style, budget, TAB_SPACES);
+    let mut end = cut_byte.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{dots}", text[..end].trim_end())
 }
