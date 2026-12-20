@@ -1,0 +1,14 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
+
+# Benchmark & temporary profiling artifacts
+/bench-data/
+
+# Packaged binary distributions
+/dist/

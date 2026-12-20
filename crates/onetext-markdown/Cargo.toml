@@ -1,0 +1,11 @@
+[package]
+name = "onetext-markdown"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memchr.workspace = true
+onetext-rope = { path = "../onetext-rope" }
+onetext-syntax = { path = "../onetext-syntax" }
+unicode-width.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "onetext-display-map"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+onetext-markdown = { path = "../onetext-markdown" }
+onetext-rope = { path = "../onetext-rope" }
+onetext-syntax = { path = "../onetext-syntax" }
+unicode-width.workspace = true

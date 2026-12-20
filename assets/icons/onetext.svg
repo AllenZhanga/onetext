@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111318"/>
+      <stop offset="100%" stop-color="#08090C"/>
+    </linearGradient>
+    <mask id="cArcMask">
+      <rect width="1024" height="1024" fill="black"/>
+      <!-- Outer & inner concentric circles of 'O' (stroke = 123px) -->
+      <circle cx="512" cy="512" r="310" fill="white"/>
+      <circle cx="512" cy="512" r="187" fill="black"/>
+      <!-- Upper-right parallel diagonal cut (exact 63px normal channel from '1' chamfer) -->
+      <polygon points="617,200 1024,200 1024,512 357,512" fill="black"/>
+      <!-- Lower-right vertical cut at x=636 (exact 63px vertical channel from '1' stem x=699) -->
+      <rect x="636" y="512" width="388" height="512" fill="black"/>
+    </mask>
+  </defs>
+
+  <!-- Matte Obsidian Squircle Base + Crisp Hairline Rim -->
+  <rect x="64" y="64" width="896" height="896" rx="202" fill="url(#bg)"/>
+  <rect x="66" y="66" width="892" height="892" rx="200" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="4"/>
+
+  <!-- Left Geometric C-Arc of 'O' -->
+  <rect width="1024" height="1024" fill="#FFFFFF" mask="url(#cArcMask)"/>
+
+  <!-- Right Architectural '1' Monolith seamlessly completing the circular 'O' contour -->
+  <path d="M 699 202
+           L 822 202
+           L 822 512
+           A 310 310 0 0 1 699 759.25
+           L 699 360
+           L 594 360
+           L 594 328
+           Z"
+        fill="#FFFFFF"/>
+</svg>

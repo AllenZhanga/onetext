@@ -1,0 +1,17 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=OneText
+Name[zh_CN]=OneText
+GenericName=Code & Markdown Editor
+GenericName[zh_CN]=代码与 Markdown 编辑器
+Comment=Native GPU-accelerated Code and Feishu-style Markdown Editor
+Comment[zh_CN]=基于 Rust + wgpu 的极速代码与飞书级 Markdown 统一编辑器
+Exec=__ONETEXT_EXEC__ %F
+Icon=dev.onetext.OneText
+Terminal=false
+StartupNotify=true
+StartupWMClass=dev.onetext.OneText
+Categories=Development;TextEditor;Utility;Office;
+MimeType=text/markdown;text/plain;text/rust;application/json;application/toml;
+Keywords=Editor;Markdown;Code;Rust;OneText;编辑器;文档;代码;

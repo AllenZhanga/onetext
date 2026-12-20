@@ -1,0 +1,17 @@
+[package]
+name = "onetext-rope"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memchr.workspace = true
+memmap2.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "rope_bench"
+harness = false

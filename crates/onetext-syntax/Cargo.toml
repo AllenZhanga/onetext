@@ -1,0 +1,14 @@
+[package]
+name = "onetext-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memchr.workspace = true
+onetext-rope = { path = "../onetext-rope" }
+tree-sitter.workspace = true
+tree-sitter-json.workspace = true
+tree-sitter-md.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-toml-ng.workspace = true

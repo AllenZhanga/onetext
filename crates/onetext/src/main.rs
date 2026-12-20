@@ -1,0 +1,2400 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
+mod chrome;
+mod docks;
+mod icons;
+mod menus;
+mod scene;
+mod sidebar;
+mod telemetry;
+mod theme;
+mod ui_types;
+mod viewer;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use onetext_gpu::{
+    FontSet, GpuRenderer, PrewarmedGpu, SceneBatch, TextShaper, TextStyle, default_cache_dir, wgpu,
+};
+use onetext_markdown::{
+    InlineStyle, MdBlockKind, parse_inline_runs, quote_content_start_in_line,
+};
+use onetext_rope::Point;
+use onetext_workspace::{TAB_SPACES, Workspace, WorkspaceModal, default_config_dir};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
+
+use crate::scene::WorkspaceSceneBuilder;
+use crate::telemetry::{current_memory_stats, current_rss_mb, run_headless_gpu_benchmark};
+use crate::ui_types::{
+    AppMenuCategory, AppOverlayMenu, ContextTarget, FrameUiOutput, PaneLayout, TelemetryHud,
+    UiAction,
+};
+
+const BASE_FONT_SIZE_PT: f32 = 15.0;
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+const CURSOR_BLINK_IDLE_STOP: Duration = Duration::from_secs(5);
+const RSS_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(360);
+
+struct CliOptions {
+    target_path: Option<PathBuf>,
+    bench_startup: bool,
+    bench_gpu: bool,
+    install_desktop: bool,
+}
+
+impl CliOptions {
+    fn parse() -> Self {
+        let mut target_path = None;
+        let mut bench_startup = false;
+        let mut bench_gpu = false;
+        let mut install_desktop = false;
+
+        for arg in std::env::args().skip(1) {
+            match arg.as_str() {
+                "--bench-startup" => bench_startup = true,
+                "--bench-gpu" => bench_gpu = true,
+                "--install-desktop" => install_desktop = true,
+                "--help" | "-h" => {
+                    println!(
+                        "OneText (onetext) v0.2 — Rust + wgpu Code & Feishu-Grade Markdown Editor\n\
+                         Usage: onetext [OPTIONS] [FILE_OR_PROJECT_FOLDER]\n\n\
+                         Options:\n  \
+                           --install-desktop Install OneText app icon & desktop launcher (Linux / SpinelOS / macOS / Windows)\n  \
+                           --bench-startup   Open native window, present First Frame, report TTFF & memory, and exit\n  \
+                           --bench-gpu       Run 1920x1080 120Hz scrolling, typing, Ctrl+X & mode-switch GPU benchmark"
+                    );
+                    std::process::exit(0);
+                }
+                _ if !arg.starts_with('-') && target_path.is_none() => {
+                    target_path = Some(PathBuf::from(arg));
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            target_path,
+            bench_startup,
+            bench_gpu,
+            install_desktop,
+        }
+    }
+}
+
+struct ParallelBootPayload {
+    gpu_prewarm_task: Option<JoinHandle<Option<PrewarmedGpu>>>,
+    content_task: Option<JoinHandle<Result<(TextShaper, Workspace), String>>>,
+}
+
+#[derive(Debug)]
+enum AppUserEvent {
+    FolderPicked(PathBuf),
+    FallbackInAppFolderBrowser,
+}
+
+struct BlockDragSession {
+    pane_idx: usize,
+    block_idx: usize,
+    drop_target_row: u32,
+}
+
+struct OneTextApp {
+    boot_start: Instant,
+    bench_startup: bool,
+    cache_dir: PathBuf,
+    event_proxy: EventLoopProxy<AppUserEvent>,
+    boot_payload: ParallelBootPayload,
+
+    window: Option<Arc<Window>>,
+    renderer: Option<GpuRenderer>,
+    shaper: Option<TextShaper>,
+    workspace: Option<Workspace>,
+    scene_builder: WorkspaceSceneBuilder,
+    scene_batch: SceneBatch,
+    last_ui: FrameUiOutput,
+
+    logical_font_pt: f32,
+    scale_factor: f64,
+    modifiers: ModifiersState,
+    cursor_pos_px: PhysicalPosition<f64>,
+    mouse_selecting_pane: Option<usize>,
+    block_drag: Option<BlockDragSession>,
+    overlay_menu: AppOverlayMenu,
+    pending_quit: bool,
+    last_click: Option<(Instant, PhysicalPosition<f64>)>,
+    focused: bool,
+
+    last_input_time: Instant,
+    next_blink_deadline: Instant,
+    cursor_visible: bool,
+
+    last_ime_rect: (i32, i32, i32),
+    last_rss_sample: Instant,
+    ttff_ms: Option<f64>,
+    last_frame_us: u64,
+    rss_mb: f64,
+}
+
+impl OneTextApp {
+    fn new(
+        boot_start: Instant,
+        opts: &CliOptions,
+        event_proxy: EventLoopProxy<AppUserEvent>,
+    ) -> Self {
+        let cache_dir = default_cache_dir();
+        let config_dir = default_config_dir();
+
+        // Thread A: Pre-initialize wgpu Instance + Adapter + Device at T=0ms
+        let gpu_prewarm_task = Some(std::thread::spawn(GpuRenderer::prewarm_device));
+
+        // Thread B: mmap cached font index + pre-warm ASCII + bootstrap Multi-Project Workspace in parallel
+        let cache_for_b = cache_dir.clone();
+        let path_for_b = opts.target_path.clone();
+        let restore_config = if opts.bench_startup {
+            None
+        } else {
+            Some(config_dir)
+        };
+        let content_task = Some(std::thread::spawn(move || {
+            let fonts = FontSet::load_cached(&cache_for_b)?;
+            let mut shaper = TextShaper::new(fonts, BASE_FONT_SIZE_PT.round());
+            shaper.warm_ascii();
+            let ws = Workspace::bootstrap(path_for_b.as_deref(), restore_config.as_deref());
+            Ok((shaper, ws))
+        }));
+
+        let now = Instant::now();
+        Self {
+            boot_start,
+            bench_startup: opts.bench_startup,
+            cache_dir,
+            event_proxy,
+            boot_payload: ParallelBootPayload {
+                gpu_prewarm_task,
+                content_task,
+            },
+            window: None,
+            renderer: None,
+            shaper: None,
+            workspace: None,
+            scene_builder: WorkspaceSceneBuilder::new(),
+            scene_batch: SceneBatch::with_capacity(12_288),
+            last_ui: FrameUiOutput::default(),
+            logical_font_pt: BASE_FONT_SIZE_PT,
+            scale_factor: 1.0,
+            modifiers: ModifiersState::empty(),
+            cursor_pos_px: PhysicalPosition::new(0.0, 0.0),
+            mouse_selecting_pane: None,
+            block_drag: None,
+            overlay_menu: AppOverlayMenu::None,
+            pending_quit: false,
+            last_click: None,
+            focused: true,
+            last_input_time: now,
+            next_blink_deadline: now + CURSOR_BLINK_INTERVAL,
+            cursor_visible: true,
+            last_ime_rect: (-1, -1, -1),
+            last_rss_sample: now,
+            ttff_ms: None,
+            last_frame_us: 0,
+            rss_mb: 0.0,
+        }
+    }
+
+    fn note_user_activity(&mut self) {
+        let now = Instant::now();
+        self.last_input_time = now;
+        self.cursor_visible = true;
+        self.next_blink_deadline = now + CURSOR_BLINK_INTERVAL;
+        if now.duration_since(self.last_rss_sample) >= RSS_SAMPLE_INTERVAL {
+            self.rss_mb = current_rss_mb();
+            self.last_rss_sample = now;
+        }
+        if let Some(ref win) = self.window {
+            win.request_redraw();
+        }
+    }
+
+    fn update_window_title(&self) {
+        if let (Some(win), Some(ws)) = (self.window.as_ref(), self.workspace.as_ref()) {
+            let ws_name = ws.file_tree.workspace_display_name();
+            let doc_title = ws
+                .active_doc()
+                .map_or("OneText", |d| d.title.as_str());
+            win.set_title(&format!("{doc_title} — {ws_name} — OneText"));
+        }
+    }
+
+    fn render_now(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(renderer), Some(shaper), Some(ws), Some(window)) = (
+            self.renderer.as_mut(),
+            self.shaper.as_mut(),
+            self.workspace.as_mut(),
+            self.window.as_ref(),
+        ) else {
+            return;
+        };
+
+        // Non-blocking checks for external file tree or background syntax updates
+        let _ = ws.file_tree.poll_fs_changes();
+
+        let frame_t0 = Instant::now();
+        let (vw, vh) = renderer.viewport_size();
+        if self.rss_mb == 0.0 {
+            self.rss_mb = current_rss_mb();
+        }
+
+        let hud = TelemetryHud {
+            ttff_ms: self
+                .ttff_ms
+                .unwrap_or_else(|| self.boot_start.elapsed().as_secs_f64() * 1000.0),
+            last_frame_us: self.last_frame_us,
+            rss_mb: self.rss_mb,
+            cursor_visible: self.cursor_visible && self.focused,
+            mouse_x: self.cursor_pos_px.x as f32,
+            mouse_y: self.cursor_pos_px.y as f32,
+            dragging_block: self
+                .block_drag
+                .as_ref()
+                .map(|d| (d.block_idx, d.drop_target_row)),
+            overlay_menu: self.overlay_menu.clone(),
+        };
+
+        let ui_out =
+            self.scene_builder
+                .build(ws, renderer, shaper, vw, vh, hud, &mut self.scene_batch);
+
+        match renderer.render_frame(shaper, &self.scene_batch, false) {
+            Ok(()) => {}
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                let sz = window.inner_size();
+                renderer.resize(sz.width, sz.height);
+                let _ = renderer.render_frame(shaper, &self.scene_batch, false);
+            }
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                event_loop.exit();
+                return;
+            }
+            Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => {}
+        }
+
+        self.last_frame_us = frame_t0.elapsed().as_micros() as u64;
+
+        // Only update Wayland/X11 IME cursor rectangle when it actually moved (eliminates per-frame IPC spam!)
+        let (cx, cy, clh) = ui_out.active_cursor_screen;
+        let ime_key = (cx.round() as i32, cy.round() as i32, clh.round() as i32);
+        if ime_key != self.last_ime_rect && cx > 0.0 && cy >= 0.0 {
+            self.last_ime_rect = ime_key;
+            let cell_w = shaper.metrics().cell_width_px;
+            window.set_ime_cursor_area(
+                LogicalPosition::new(
+                    cx as f64 / self.scale_factor,
+                    cy as f64 / self.scale_factor,
+                ),
+                LogicalSize::new(
+                    (cell_w as f64 / self.scale_factor).max(2.0),
+                    (clh as f64 / self.scale_factor).max(14.0),
+                ),
+            );
+        }
+
+        self.last_ui = ui_out;
+
+        if self.ttff_ms.is_none() {
+            let ttff = self.boot_start.elapsed().as_secs_f64() * 1000.0;
+            self.ttff_ms = Some(ttff);
+            self.rss_mb = current_rss_mb();
+            renderer.persist_pipeline_cache_once();
+
+            if self.bench_startup {
+                let info = renderer.init_info();
+                let mem = current_memory_stats();
+                println!("=== OneText M1+M2 Native Window Cold-Start Report ===");
+                println!("Adapter              : {} ({:?})", info.adapter_name, info.backend);
+                println!("PipelineCache Hit    : {}", info.pipeline_cache_disk_hit);
+                println!("Cold-Start TTFF      : {:.2} ms", ttff);
+                println!("First Frame Render   : {} µs", self.last_frame_us);
+                println!(
+                    "Memory (Private Heap): {:.2} MiB (RssAnon) | Shared Libs/Mmap: {:.2} MiB | Total VmRSS: {:.2} MiB",
+                    mem.rss_anon_mb, mem.rss_file_mb, mem.vm_rss_mb
+                );
+                if let Some(doc) = ws.active_doc() {
+                    println!(
+                        "Document             : {} ({} bytes, {} lines)",
+                        doc.title,
+                        doc.buffer.len(),
+                        doc.buffer.line_count()
+                    );
+                }
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn ensure_active_cursor_visible(&mut self) {
+        let (Some(ws), Some(shaper)) = (self.workspace.as_mut(), self.shaper.as_mut()) else {
+            return;
+        };
+        let p_idx = ws.active_pane.min(ws.panes.len().saturating_sub(1));
+        let Some(pane_layout) = self.last_ui.panes.iter().find(|p| p.pane_idx == p_idx).copied()
+        else {
+            return;
+        };
+
+        let doc_id = ws.panes[p_idx].doc_id;
+        let Some((pt, line_vis_col)) = ws.doc(doc_id).map(|d| {
+            let pt = d.primary_head_point();
+            let mut line = String::new();
+            d.buffer.write_line(pt.row, &mut line);
+            let vc = TextShaper::visual_column_at_byte(&line, pt.column as usize, TAB_SPACES) as f32;
+            (pt, vc)
+        }) else {
+            return;
+        };
+
+        let pane = &mut ws.panes[p_idx];
+        let rm = pane.display_map.row_metrics(pt.row);
+        let top = rm.top_y_px;
+        let bottom = top + (rm.height_px as f64);
+        let margin_y = (shaper.metrics().line_height_px as f64) * 1.5;
+        let view_h = pane_layout.rect.h as f64;
+
+        if pt.row == 0 && top == 0.0 {
+            pane.scroll_y_px = 0.0;
+        } else if top < pane.scroll_y_px + margin_y {
+            pane.scroll_y_px = (top - margin_y).max(0.0);
+        } else if bottom + margin_y > pane.scroll_y_px + view_h {
+            pane.scroll_y_px = (bottom + margin_y - view_h).max(0.0);
+        }
+
+        if pane_layout.live_markdown {
+            pane.scroll_x_px = 0.0;
+        } else {
+            let cx = line_vis_col * shaper.metrics().cell_width_px;
+            let text_w = (pane_layout.rect.w - pane_layout.gutter_w - pane_layout.text_pad_left)
+                .max(60.0);
+            let margin_x = shaper.metrics().cell_width_px * 4.0;
+            if cx < pane.scroll_x_px + margin_x {
+                pane.scroll_x_px = (cx - margin_x).max(0.0);
+            } else if cx + margin_x > pane.scroll_x_px + text_w {
+                pane.scroll_x_px = (cx + margin_x - text_w).max(0.0);
+            }
+        }
+
+        // Keep SplitSync sibling pane vertically synchronized!
+        if ws.panes.len() == 2
+            && ws.panes[0].doc_id == ws.panes[1].doc_id
+            && ws.doc(doc_id).is_some_and(|d| d.is_markdown())
+        {
+            let other = 1 - p_idx;
+            let other_top = ws.panes[other].display_map.row_metrics(pt.row).top_y_px;
+            let rel_in_view = (ws.panes[p_idx].display_map.row_metrics(pt.row).top_y_px
+                - ws.panes[p_idx].scroll_y_px)
+                .max(0.0);
+            ws.panes[other].scroll_y_px = (other_top - rel_in_view).max(0.0);
+        }
+    }
+
+    fn trigger_native_folder_dialog(&mut self) {
+        let start_dir = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.file_tree.root().map(std::path::Path::to_path_buf))
+            .or_else(|| std::env::current_dir().ok());
+        let proxy = self.event_proxy.clone();
+        if let Some(ref mut ws) = self.workspace {
+            ws.modal = WorkspaceModal::None;
+            ws.status_notice = Some("正在打开系统目录选择窗口...".into());
+        }
+        spawn_native_folder_picker(proxy, start_dir);
+        self.note_user_activity();
+    }
+
+    fn dispatch_ui_action(&mut self, action: UiAction) {
+        // Handle menu hover / toggle actions first without closing the cascading menu
+        match action {
+            UiAction::ToggleAppMenu => {
+                self.overlay_menu = match self.overlay_menu {
+                    AppOverlayMenu::AppMenu { .. } => AppOverlayMenu::None,
+                    _ => AppOverlayMenu::AppMenu {
+                        active_category: AppMenuCategory::File,
+                    },
+                };
+                self.note_user_activity();
+                return;
+            }
+            UiAction::HoverAppMenuCategory(cat) => {
+                self.overlay_menu = AppOverlayMenu::AppMenu {
+                    active_category: cat,
+                };
+                self.note_user_activity();
+                return;
+            }
+            UiAction::OpenContextMenu(x, y, target) => {
+                if let Some(ref mut ws) = self.workspace {
+                    match &target {
+                        ContextTarget::File(p) | ContextTarget::Folder { path: p, .. } => {
+                            ws.file_tree.selected_path = Some(p.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                self.overlay_menu = AppOverlayMenu::ContextMenu { x, y, target };
+                self.note_user_activity();
+                return;
+            }
+            UiAction::DismissOverlayMenu => {
+                self.overlay_menu = AppOverlayMenu::None;
+                self.note_user_activity();
+                return;
+            }
+            _ => {}
+        }
+
+        // Any executed command automatically dismisses any open overlay menu!
+        self.overlay_menu = AppOverlayMenu::None;
+
+        let Some(ref mut ws) = self.workspace else {
+            return;
+        };
+        ws.status_notice = None;
+
+        match action {
+            UiAction::ToggleAppMenu
+            | UiAction::HoverAppMenuCategory(_)
+            | UiAction::OpenContextMenu(..)
+            | UiAction::DismissOverlayMenu => {}
+            UiAction::ToggleSidebar => {
+                ws.sidebar_visible = !ws.sidebar_visible;
+                ws.persist_now();
+            }
+            UiAction::SelectLeftActivity(panel_id) => {
+                ws.select_left_activity(&panel_id);
+            }
+            UiAction::ToggleBottomDock => {
+                ws.toggle_bottom_dock();
+            }
+            UiAction::SelectBottomPanel(panel_id) => {
+                ws.select_bottom_panel(&panel_id);
+            }
+            UiAction::ToggleRightDock => {
+                ws.toggle_right_dock();
+            }
+            UiAction::SelectRightPanel(panel_id) => {
+                ws.select_right_panel(&panel_id);
+            }
+            UiAction::ReloadPlugins => {
+                ws.reload_plugins();
+            }
+            UiAction::FocusTab(id) => {
+                ws.focus_doc(id);
+                self.update_window_title();
+            }
+            UiAction::CloseTab(id) => {
+                ws.close_tab(id);
+                self.update_window_title();
+            }
+            UiAction::NewUntitledTab => {
+                ws.create_untitled_tab();
+                self.update_window_title();
+            }
+            UiAction::CycleMarkdownMode => {
+                ws.cycle_markdown_view_mode();
+            }
+            UiAction::ToggleMdSyntaxReveal => {
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.md_reveal_active_line_syntax = !doc.md_reveal_active_line_syntax;
+                }
+            }
+            UiAction::ToggleSplitPane => {
+                ws.toggle_split_pane();
+            }
+            UiAction::OpenFuzzyFinder => {
+                ws.modal = WorkspaceModal::FuzzyFinder {
+                    query: String::new(),
+                    selected: 0,
+                };
+            }
+            UiAction::OpenInFileSearch => {
+                ws.modal = WorkspaceModal::InFileSearch {
+                    query: String::new(),
+                };
+            }
+            UiAction::OpenProjectManager => {
+                ws.prompt_project_manager();
+            }
+            UiAction::PickFolderNative => {
+                self.trigger_native_folder_dialog();
+                return;
+            }
+            UiAction::PromptOpenFolder => ws.prompt_open_folder(),
+            UiAction::BrowseIntoFolder(dir) => ws.browse_open_folder_into(dir),
+            UiAction::ConfirmOpenFolder(dir) | UiAction::AddProject(dir) => {
+                ws.modal = WorkspaceModal::None;
+                let _ = ws.add_project_dir(dir);
+                self.update_window_title();
+            }
+            UiAction::RemoveProject(dir) => {
+                ws.remove_project_dir(&dir);
+                self.update_window_title();
+            }
+            UiAction::FocusProject(dir) => {
+                ws.modal = WorkspaceModal::None;
+                ws.sidebar_visible = true;
+                ws.docks.active_left_panel = "onetext.explorer".into();
+                ws.file_tree.reveal_path(&dir);
+                ws.persist_now();
+                self.update_window_title();
+            }
+            UiAction::ForgetRecentProject(dir) => {
+                ws.forget_recent_project(&dir);
+            }
+            UiAction::PromptNewFile => ws.prompt_new_file(),
+            UiAction::PromptNewFolder => ws.prompt_new_folder(),
+            UiAction::PromptRenameSelected => ws.prompt_rename_selected(),
+            UiAction::PromptDeleteSelected => ws.prompt_delete_selected(),
+            UiAction::NewFileIn(dir) => ws.prompt_new_file_in(dir),
+            UiAction::NewFolderIn(dir) => ws.prompt_new_folder_in(dir),
+            UiAction::RenamePath(path) => ws.prompt_rename_path(path),
+            UiAction::DeletePath(path) => ws.prompt_delete_path(path),
+            UiAction::OpenInSplit(path) => {
+                if let Err(e) = ws.open_file_in_split(path) {
+                    ws.status_notice = Some(e);
+                }
+                self.update_window_title();
+            }
+            UiAction::CopyText(text) => {
+                ws.clipboard.set_text(text, false);
+                ws.status_notice = Some("已复制到剪贴板".into());
+            }
+            UiAction::ToggleTreeDir(path) => {
+                ws.file_tree.toggle_dir(&path);
+                ws.persist_now();
+            }
+            UiAction::OpenTreeFile(path) => {
+                if let Err(e) = ws.open_or_focus_file(path) {
+                    ws.status_notice = Some(e);
+                }
+                self.update_window_title();
+            }
+            UiAction::EditorUndo => {
+                if let Some(doc) = ws.active_doc_mut()
+                    && doc.is_text_editable()
+                {
+                    doc.undo();
+                }
+                self.ensure_active_cursor_visible();
+            }
+            UiAction::EditorRedo => {
+                if let Some(doc) = ws.active_doc_mut()
+                    && doc.is_text_editable()
+                {
+                    doc.redo();
+                }
+                self.ensure_active_cursor_visible();
+            }
+            UiAction::EditorCut => {
+                let id = ws.active_doc_id();
+                let mut cb = std::mem::take(&mut ws.clipboard);
+                if let Some(doc) = ws.doc_mut(id)
+                    && doc.is_text_editable()
+                {
+                    doc.cut_to_clipboard(&mut cb);
+                }
+                ws.clipboard = cb;
+                ws.refresh_slash_menu_trigger();
+                self.ensure_active_cursor_visible();
+            }
+            UiAction::EditorCopy => {
+                let id = ws.active_doc_id();
+                let mut cb = std::mem::take(&mut ws.clipboard);
+                if let Some(doc) = ws.doc(id)
+                    && doc.is_text_editable()
+                {
+                    doc.copy_to_clipboard(&mut cb);
+                }
+                ws.clipboard = cb;
+            }
+            UiAction::EditorPaste => {
+                let id = ws.active_doc_id();
+                let mut cb = std::mem::take(&mut ws.clipboard);
+                if let Some(doc) = ws.doc_mut(id)
+                    && doc.is_text_editable()
+                {
+                    doc.paste_from_clipboard(&mut cb);
+                }
+                ws.clipboard = cb;
+                ws.refresh_slash_menu_trigger();
+                self.ensure_active_cursor_visible();
+            }
+            UiAction::EditorSelectAll => {
+                if let Some(doc) = ws.active_doc_mut()
+                    && doc.is_text_editable()
+                {
+                    doc.select_all();
+                }
+            }
+            UiAction::EditorSave => {
+                let needs_path = ws
+                    .active_doc()
+                    .is_some_and(|d| d.is_text_editable() && d.file_path.is_none());
+                if needs_path {
+                    ws.prompt_new_file();
+                } else if let Some(doc) = ws.active_doc_mut()
+                    && doc.is_text_editable()
+                {
+                    match doc.save_to_disk() {
+                        Ok(_) => ws.status_notice = Some("已保存".into()),
+                        Err(e) => ws.status_notice = Some(format!("保存失败: {e}")),
+                    }
+                }
+            }
+            UiAction::ZoomDelta(dir) => {
+                let img_zoomed = ws.active_doc_mut().is_some_and(|d| {
+                    d.adjust_image_zoom(if dir > 0 { 1.25 } else { 0.80 })
+                });
+                if !img_zoomed {
+                    self.logical_font_pt = (self.logical_font_pt + dir as f32).clamp(9.0, 42.0);
+                    if let Some(ref mut shaper) = self.shaper {
+                        shaper
+                            .set_font_size((self.logical_font_pt * self.scale_factor as f32).round());
+                    }
+                }
+            }
+            UiAction::ZoomReset => {
+                let img_reset = ws.active_doc_mut().is_some_and(|d| d.set_image_zoom(None));
+                if !img_reset {
+                    self.logical_font_pt = BASE_FONT_SIZE_PT;
+                    if let Some(ref mut shaper) = self.shaper {
+                        shaper
+                            .set_font_size((self.logical_font_pt * self.scale_factor as f32).round());
+                    }
+                }
+            }
+            UiAction::QuitApp => {
+                ws.persist_now();
+                self.pending_quit = true;
+            }
+            UiAction::ImageZoomStep(factor) => {
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.adjust_image_zoom(factor);
+                }
+            }
+            UiAction::ImageZoomFit => {
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.set_image_zoom(None);
+                }
+            }
+            UiAction::ImageZoomOneToOne => {
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.set_image_zoom(Some(1.0));
+                }
+            }
+            UiAction::ToggleCheckbox { pane_idx, row } => {
+                ws.active_pane = pane_idx.min(ws.panes.len().saturating_sub(1));
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.toggle_markdown_checkbox(row);
+                }
+            }
+            UiAction::InsertBlockBelow {
+                pane_idx,
+                after_row,
+            } => {
+                ws.active_pane = pane_idx.min(ws.panes.len().saturating_sub(1));
+                if let Some(doc) = ws.active_doc_mut() {
+                    let line_end = doc.buffer.line_range(after_row).end;
+                    doc.set_single_cursor(line_end);
+                    doc.insert_text("\n/");
+                }
+                ws.refresh_slash_menu_trigger();
+            }
+            UiAction::StartBlockDrag {
+                pane_idx,
+                block_idx,
+            } => {
+                ws.active_pane = pane_idx.min(ws.panes.len().saturating_sub(1));
+                let start_row = ws
+                    .active_doc()
+                    .and_then(|d| d.markdown.as_ref())
+                    .and_then(|m| m.blocks().get(block_idx))
+                    .map_or(0, |b| b.row_range.start);
+                self.block_drag = Some(BlockDragSession {
+                    pane_idx,
+                    block_idx,
+                    drop_target_row: start_row,
+                });
+            }
+            UiAction::FocusTableCell {
+                pane_idx,
+                byte_range,
+            } => {
+                ws.active_pane = pane_idx.min(ws.panes.len().saturating_sub(1));
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.set_single_cursor(byte_range.end);
+                }
+            }
+            UiAction::TableAddRow(pane_idx) => {
+                ws.active_pane = pane_idx.min(ws.panes.len().saturating_sub(1));
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.table_insert_row_below();
+                }
+            }
+            UiAction::TableAddCol(pane_idx) => {
+                ws.active_pane = pane_idx.min(ws.panes.len().saturating_sub(1));
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.table_insert_col_right();
+                }
+            }
+            UiAction::TableFormat(pane_idx) => {
+                ws.active_pane = pane_idx.min(ws.panes.len().saturating_sub(1));
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.format_table_at_cursor();
+                }
+            }
+            UiAction::FormatInline(delim) => {
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.toggle_markdown_inline_delimiter(delim);
+                }
+            }
+            UiAction::FormatLink => {
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.wrap_markdown_link();
+                }
+            }
+            UiAction::ExecuteSlashCommand(idx) => {
+                let candidates = ws.current_slash_candidates();
+                if let (Some(slash), Some(&cmd)) = (ws.slash_menu.take(), candidates.get(idx))
+                    && let Some(doc) = ws.active_doc_mut()
+                {
+                    doc.execute_slash_command(slash.slash_byte_offset, cmd);
+                }
+            }
+            UiAction::PickFuzzyFile(path) => {
+                ws.modal = WorkspaceModal::None;
+                let _ = ws.open_or_focus_file(path);
+                self.update_window_title();
+            }
+            UiAction::SearchStep(forward) => {
+                if let WorkspaceModal::InFileSearch { ref query } = ws.modal.clone() {
+                    ws.find_next_in_active_doc(query, forward);
+                }
+                self.ensure_active_cursor_visible();
+            }
+            UiAction::CloseModal => {
+                ws.modal = WorkspaceModal::None;
+            }
+        }
+        self.note_user_activity();
+    }
+
+    /// Maps a screen `(px, py)` inside `pane_layout` to an exact UTF-8 byte offset in that pane's document.
+    fn screen_pos_to_doc_offset(&mut self, pane_layout: PaneLayout, px: f32, py: f32) -> Option<usize> {
+        let (Some(ws), Some(shaper)) = (self.workspace.as_ref(), self.shaper.as_mut()) else {
+            return None;
+        };
+        let pane = ws.panes.get(pane_layout.pane_idx)?;
+        let doc = ws.doc(pane.doc_id)?;
+        let snap = doc.snapshot();
+
+        let rel_y = (py - pane_layout.rect.y).max(0.0) as f64 + pane.scroll_y_px;
+        let (row, _) = pane.display_map.row_at_pixel_y(rel_y);
+        let line_range = snap.line_range(row);
+        let line = snap.slice_to_string(line_range.clone());
+
+        let base_origin_x =
+            pane_layout.rect.x + pane_layout.gutter_w + pane_layout.text_pad_left - pane.scroll_x_px;
+
+        if !pane_layout.live_markdown {
+            let rel_x = (px - base_origin_x).max(0.0);
+            let vis_col = rel_x / shaper.metrics().cell_width_px.max(1.0);
+            let byte_col = TextShaper::byte_at_visual_column(&line, vis_col, TAB_SPACES);
+            return Some(snap.point_to_offset(Point::new(row, byte_col as u32)));
+        }
+
+        // Live Block Markdown proportional & syntax-hidden hit-testing
+        let rm = pane.display_map.row_metrics(row);
+        let base_font_px = shaper.metrics().font_size_px;
+        let cell_w = shaper.metrics().cell_width_px;
+        let row_font_px = (base_font_px * rm.font_scale).round();
+        let base_row_style = TextStyle::sans(row_font_px, rm.bold, false);
+
+        let mut content_start = 0usize;
+        let mut pen_x = base_origin_x;
+        let reveal_raw = doc.md_reveal_active_line_syntax && row == doc.primary_head_point().row;
+
+        if let Some(ref md) = doc.markdown
+            && let Some(block) = md.block_at_row(row)
+        {
+            match &block.kind {
+                MdBlockKind::CodeFence { .. } => {
+                    let code_style = TextStyle::mono((base_font_px * 0.94).round());
+                    let card_x = pane_layout.rect.x + pane_layout.gutter_w + 18.0;
+                    let local_b =
+                        shaper.byte_at_styled_x(&line, code_style, (px - card_x).max(0.0), TAB_SPACES);
+                    return Some(line_range.start + local_b);
+                }
+                MdBlockKind::Heading {
+                    content_byte_offset,
+                    ..
+                } if !reveal_raw => {
+                    content_start = content_byte_offset.saturating_sub(line_range.start);
+                }
+                MdBlockKind::TaskItem {
+                    indent_cols,
+                    content_byte_offset,
+                    ..
+                } if !reveal_raw => {
+                    content_start = content_byte_offset.saturating_sub(line_range.start);
+                    let box_sz = (base_font_px * 1.05).round().clamp(14.0, 22.0);
+                    pen_x += (*indent_cols as f32) * cell_w + box_sz + 9.0;
+                }
+                MdBlockKind::BulletItem {
+                    indent_cols,
+                    content_byte_offset,
+                } if !reveal_raw => {
+                    content_start = content_byte_offset.saturating_sub(line_range.start);
+                    pen_x += (*indent_cols as f32) * cell_w + 18.0;
+                }
+                MdBlockKind::OrderedItem {
+                    indent_cols,
+                    ordinal,
+                    content_byte_offset,
+                } if !reveal_raw => {
+                    content_start = content_byte_offset.saturating_sub(line_range.start);
+                    let marker = format!("{ordinal}. ");
+                    let mw = shaper.x_offset_for_styled_byte(
+                        &marker,
+                        TextStyle::sans(row_font_px, true, false),
+                        marker.len(),
+                        TAB_SPACES,
+                    );
+                    pen_x += (*indent_cols as f32) * cell_w + mw + 2.0;
+                }
+                MdBlockKind::Callout { .. } | MdBlockKind::BlockQuote if !reveal_raw => {
+                    pen_x += 14.0;
+                    content_start = quote_content_start_in_line(&line);
+                }
+                _ => {}
+            }
+        }
+
+        let runs = parse_inline_runs(&line, content_start, reveal_raw);
+        if runs.is_empty() || px <= pen_x {
+            return Some(line_range.start + content_start.min(line.len()));
+        }
+
+        for run in &runs {
+            let slice = &line[run.line_byte_range.clone()];
+            let st = match run.style {
+                InlineStyle::Bold => TextStyle::sans(row_font_px, true, base_row_style.italic),
+                InlineStyle::Italic => TextStyle::sans(row_font_px, base_row_style.bold, true),
+                InlineStyle::BoldItalic => TextStyle::sans(row_font_px, true, true),
+                InlineStyle::InlineCode => TextStyle::mono((row_font_px * 0.90).round()),
+                _ => base_row_style,
+            };
+            if matches!(run.style, InlineStyle::InlineCode) {
+                pen_x += 2.0;
+            }
+            let w = shaper.x_offset_for_styled_byte(slice, st, slice.len(), TAB_SPACES);
+            if px <= pen_x + w {
+                let sub_b = shaper.byte_at_styled_x(slice, st, (px - pen_x).max(0.0), TAB_SPACES);
+                return Some(line_range.start + run.line_byte_range.start + sub_b);
+            }
+            pen_x += w + if matches!(run.style, InlineStyle::InlineCode) {
+                3.0
+            } else {
+                0.0
+            };
+        }
+
+        Some(line_range.end)
+    }
+
+    fn handle_modal_key_input(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let Some(ref mut ws) = self.workspace else {
+            return false;
+        };
+        if matches!(ws.modal, WorkspaceModal::None) {
+            return false;
+        }
+
+        let shift = self.modifiers.shift_key();
+        match event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                ws.modal = WorkspaceModal::None;
+                self.note_user_activity();
+                return true;
+            }
+            Key::Named(NamedKey::Enter) => {
+                if let WorkspaceModal::InFileSearch { ref query } = ws.modal.clone() {
+                    ws.find_next_in_active_doc(query, !shift);
+                    self.ensure_active_cursor_visible();
+                } else {
+                    ws.submit_active_modal();
+                    self.update_window_title();
+                }
+                self.note_user_activity();
+                return true;
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                match &mut ws.modal {
+                    WorkspaceModal::FuzzyFinder { selected, .. }
+                    | WorkspaceModal::OpenFolder { selected, .. }
+                    | WorkspaceModal::ProjectManager { selected } => {
+                        *selected = selected.saturating_sub(1);
+                        self.note_user_activity();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                let pm_max = ws.project_manager_items().len().min(10).saturating_sub(1);
+                match &mut ws.modal {
+                    WorkspaceModal::FuzzyFinder { selected, .. } => {
+                        *selected = (*selected + 1).min(9);
+                        self.note_user_activity();
+                        return true;
+                    }
+                    WorkspaceModal::OpenFolder {
+                        subdirs, selected, ..
+                    } => {
+                        let max_i = subdirs.len().min(9).saturating_sub(1);
+                        *selected = (*selected + 1).min(max_i);
+                        self.note_user_activity();
+                        return true;
+                    }
+                    WorkspaceModal::ProjectManager { selected } => {
+                        *selected = (*selected + 1).min(pm_max);
+                        self.note_user_activity();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if let WorkspaceModal::OpenFolder {
+                    ref subdirs,
+                    selected,
+                    ..
+                } = ws.modal
+                    && let Some(sub) = subdirs.get(selected).cloned()
+                {
+                    ws.browse_open_folder_into(sub);
+                    self.note_user_activity();
+                    return true;
+                }
+            }
+            Key::Named(NamedKey::Backspace) => {
+                match &mut ws.modal {
+                    WorkspaceModal::FuzzyFinder { query, selected } => {
+                        query.pop();
+                        *selected = 0;
+                    }
+                    WorkspaceModal::InFileSearch { query } => {
+                        query.pop();
+                    }
+                    WorkspaceModal::NewFile { input, .. }
+                    | WorkspaceModal::NewFolder { input, .. }
+                    | WorkspaceModal::RenameEntry { input, .. } => {
+                        input.pop();
+                    }
+                    WorkspaceModal::OpenFolder { current_dir, .. } => {
+                        if let Some(parent) = current_dir.parent().map(std::path::Path::to_path_buf)
+                        {
+                            ws.browse_open_folder_into(parent);
+                        }
+                    }
+                    _ => {}
+                }
+                self.note_user_activity();
+                return true;
+            }
+            _ => {}
+        }
+
+        let primary_mod = self.modifiers.control_key() || self.modifiers.super_key();
+        if !primary_mod
+            && !self.modifiers.alt_key()
+            && let Some(ref txt) = event.text
+        {
+            let clean: String = txt.chars().filter(|&c| c >= ' ' && c != '\u{7f}').collect();
+            if !clean.is_empty() {
+                let mut live_search = None;
+                match &mut ws.modal {
+                    WorkspaceModal::FuzzyFinder { query, selected } => {
+                        query.push_str(&clean);
+                        *selected = 0;
+                    }
+                    WorkspaceModal::InFileSearch { query } => {
+                        query.push_str(&clean);
+                        live_search = Some(query.clone());
+                    }
+                    WorkspaceModal::NewFile { input, .. }
+                    | WorkspaceModal::NewFolder { input, .. }
+                    | WorkspaceModal::RenameEntry { input, .. } => {
+                        input.push_str(&clean);
+                    }
+                    WorkspaceModal::OpenFolder { .. }
+                    | WorkspaceModal::ProjectManager { .. }
+                    | WorkspaceModal::ConfirmDelete { .. }
+                    | WorkspaceModal::None => {}
+                }
+                if let Some(q) = live_search {
+                    ws.find_next_in_active_doc(&q, true);
+                    self.ensure_active_cursor_visible();
+                }
+                self.note_user_activity();
+                return true;
+            }
+        }
+        true
+    }
+}
+
+impl ApplicationHandler<AppUserEvent> for OneTextApp {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppUserEvent) {
+        match event {
+            AppUserEvent::FolderPicked(dir) => {
+                if let Some(ref mut ws) = self.workspace {
+                    ws.modal = WorkspaceModal::None;
+                    let _ = ws.add_project_dir(dir);
+                }
+                self.update_window_title();
+                self.note_user_activity();
+            }
+            AppUserEvent::FallbackInAppFolderBrowser => {
+                if let Some(ref mut ws) = self.workspace {
+                    ws.prompt_open_folder();
+                }
+                self.note_user_activity();
+            }
+        }
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+
+        let attrs = WindowAttributes::default()
+            .with_title("OneText")
+            .with_inner_size(LogicalSize::new(1360.0, 860.0))
+            .with_window_icon(load_embedded_window_icon());
+
+        #[cfg(target_os = "linux")]
+        let attrs = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            let a = WindowAttributesExtWayland::with_name(attrs, "dev.onetext.OneText", "onetext");
+            WindowAttributesExtX11::with_name(a, "dev.onetext.OneText", "onetext")
+        };
+
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .expect("Failed to create native OS window"),
+        );
+        window.set_ime_allowed(true);
+        self.scale_factor = window.scale_factor();
+
+        let (mut shaper, workspace) = self
+            .boot_payload
+            .content_task
+            .take()
+            .expect("content_task")
+            .join()
+            .expect("content_task panicked")
+            .expect("Failed to initialize fonts or workspace");
+
+        let physical_font_px = (self.logical_font_pt * self.scale_factor as f32).round();
+        if (physical_font_px - shaper.metrics().font_size_px).abs() > 0.1 {
+            shaper.set_font_size(physical_font_px);
+            shaper.warm_ascii();
+        }
+
+        let prewarmed = self
+            .boot_payload
+            .gpu_prewarm_task
+            .take()
+            .expect("gpu_prewarm_task")
+            .join()
+            .expect("gpu_prewarm_task panicked");
+
+        let renderer = GpuRenderer::new_windowed(
+            prewarmed,
+            Arc::clone(&window),
+            &self.cache_dir,
+            !self.bench_startup,
+        )
+        .expect("Failed to initialize wgpu renderer");
+
+        self.window = Some(window);
+        self.renderer = Some(renderer);
+        self.shaper = Some(shaper);
+        self.workspace = Some(workspace);
+        self.update_window_title();
+
+        self.render_now(event_loop);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                if let Some(ref ws) = self.workspace
+                    && !self.bench_startup
+                {
+                    ws.persist_now();
+                }
+                event_loop.exit();
+            }
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if focused {
+                    self.note_user_activity();
+                } else {
+                    if let Some(ref ws) = self.workspace
+                        && !self.bench_startup
+                    {
+                        ws.persist_now();
+                    }
+                    if let Some(ref win) = self.window {
+                        win.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(ref mut renderer) = self.renderer {
+                    renderer.resize(size.width, size.height);
+                }
+                if let Some(ref win) = self.window {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scale_factor = scale_factor;
+                if let Some(ref mut shaper) = self.shaper {
+                    shaper.set_font_size((self.logical_font_pt * scale_factor as f32).round());
+                    shaper.warm_ascii();
+                }
+                if let Some(ref win) = self.window {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
+            WindowEvent::Ime(ime) => {
+                if let Some(ref mut ws) = self.workspace {
+                    if !matches!(ws.modal, WorkspaceModal::None) {
+                        if let Ime::Commit(text) = ime {
+                            let mut live_search = None;
+                            match &mut ws.modal {
+                                WorkspaceModal::FuzzyFinder { query, selected } => {
+                                    query.push_str(&text);
+                                    *selected = 0;
+                                }
+                                WorkspaceModal::InFileSearch { query } => {
+                                    query.push_str(&text);
+                                    live_search = Some(query.clone());
+                                }
+                                WorkspaceModal::NewFile { input, .. }
+                                | WorkspaceModal::NewFolder { input, .. }
+                                | WorkspaceModal::RenameEntry { input, .. } => {
+                                    input.push_str(&text);
+                                }
+                                _ => {}
+                            }
+                            if let Some(q) = live_search {
+                                ws.find_next_in_active_doc(&q, true);
+                            }
+                            self.note_user_activity();
+                        }
+                        return;
+                    }
+
+                    if let Some(doc) = ws.active_doc_mut()
+                        && doc.is_text_editable()
+                    {
+                        match ime {
+                            Ime::Enabled => {}
+                            Ime::Preedit(text, _) => {
+                                doc.ime_preedit = if text.is_empty() { None } else { Some(text) };
+                                self.note_user_activity();
+                            }
+                            Ime::Commit(text) => {
+                                doc.ime_preedit = None;
+                                doc.insert_text(&text);
+                                ws.refresh_slash_menu_trigger();
+                                self.ensure_active_cursor_visible();
+                                self.note_user_activity();
+                            }
+                            Ime::Disabled => {
+                                doc.ime_preedit = None;
+                                if let Some(ref win) = self.window {
+                                    win.request_redraw();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let primary_mod = self.modifiers.control_key() || self.modifiers.super_key();
+                let shift = self.modifiers.shift_key();
+                let alt = self.modifiers.alt_key();
+
+                if self.overlay_menu.is_open() {
+                    if event.logical_key == Key::Named(NamedKey::Escape) {
+                        self.overlay_menu = AppOverlayMenu::None;
+                        self.note_user_activity();
+                        return;
+                    }
+                    self.overlay_menu = AppOverlayMenu::None;
+                }
+
+                // Global modal-opening shortcuts take priority even while another modal is open
+                if primary_mod
+                    && let Key::Character(ref ch) = event.logical_key
+                {
+                    match ch.as_str() {
+                        "p" | "P" => {
+                            if let Some(ref mut ws) = self.workspace {
+                                ws.modal = WorkspaceModal::FuzzyFinder {
+                                    query: String::new(),
+                                    selected: 0,
+                                };
+                                self.note_user_activity();
+                            }
+                            return;
+                        }
+                        "f" | "F" => {
+                            if let Some(ref mut ws) = self.workspace {
+                                let seed = ws
+                                    .active_doc()
+                                    .and_then(|d| {
+                                        let snap = d.snapshot();
+                                        let r = d.primary().byte_range(&snap);
+                                        if !r.is_empty() && r.len() <= 64 {
+                                            let s = snap.slice_to_string(r);
+                                            (!s.contains('\n')).then_some(s)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or_default();
+                                ws.modal = WorkspaceModal::InFileSearch { query: seed };
+                                self.note_user_activity();
+                            }
+                            return;
+                        }
+                        "q" | "Q" => {
+                            if let Some(ref ws) = self.workspace
+                                && !self.bench_startup
+                            {
+                                ws.persist_now();
+                            }
+                            event_loop.exit();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Route input to active modal if open
+                if self.handle_modal_key_input(&event) {
+                    return;
+                }
+
+                // Handle `/` Slash Command Menu navigation (`Up`, `Down`, `Enter`, `Tab`, `Esc`)
+                if let Some(ref mut ws) = self.workspace
+                    && ws.slash_menu.is_some()
+                {
+                    let candidates = ws.current_slash_candidates();
+                    let max_n = candidates.len().min(8);
+                    match event.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            ws.slash_menu = None;
+                            self.note_user_activity();
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowUp) if max_n > 0 => {
+                            if let Some(ref mut sm) = ws.slash_menu {
+                                sm.selected = if sm.selected == 0 {
+                                    max_n - 1
+                                } else {
+                                    sm.selected - 1
+                                };
+                            }
+                            self.note_user_activity();
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowDown) if max_n > 0 => {
+                            if let Some(ref mut sm) = ws.slash_menu {
+                                sm.selected = (sm.selected + 1) % max_n;
+                            }
+                            self.note_user_activity();
+                            return;
+                        }
+                        Key::Named(NamedKey::Enter | NamedKey::Tab) if max_n > 0 => {
+                            let sel = ws
+                                .slash_menu
+                                .take()
+                                .map(|s| (s.slash_byte_offset, s.selected.min(max_n - 1)));
+                            if let Some((off, idx)) = sel
+                                && let Some(&cmd) = candidates.get(idx)
+                                && let Some(doc) = ws.active_doc_mut()
+                            {
+                                doc.execute_slash_command(off, cmd);
+                            }
+                            self.ensure_active_cursor_visible();
+                            self.note_user_activity();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // `Alt + B` toggles sidebar unambiguously anywhere
+                if alt
+                    && !primary_mod
+                    && let Key::Character(ref ch) = event.logical_key
+                    && matches!(ch.as_str(), "b" | "B")
+                {
+                    if let Some(ref mut ws) = self.workspace {
+                        ws.sidebar_visible = !ws.sidebar_visible;
+                        self.note_user_activity();
+                    }
+                    return;
+                }
+
+                // `F2` renames selected explorer item
+                if event.logical_key == Key::Named(NamedKey::F2) {
+                    if let Some(ref mut ws) = self.workspace {
+                        ws.prompt_rename_selected();
+                        self.note_user_activity();
+                    }
+                    return;
+                }
+
+                // Primary `Ctrl / Cmd` Shortcuts
+                if primary_mod {
+                    if event.logical_key == Key::Named(NamedKey::Tab) {
+                        if let Some(ref mut ws) = self.workspace {
+                            ws.cycle_tab(!shift);
+                            self.update_window_title();
+                            self.note_user_activity();
+                        }
+                        return;
+                    }
+
+                    if let Key::Character(ref ch) = event.logical_key {
+                        let mut shortcut_handled = true;
+                        match ch.as_str() {
+                            "c" | "C" => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    let id = ws.active_doc_id();
+                                    let mut cb = std::mem::take(&mut ws.clipboard);
+                                    if let Some(doc) = ws.doc(id) {
+                                        doc.copy_to_clipboard(&mut cb);
+                                    }
+                                    ws.clipboard = cb;
+                                }
+                            }
+                            "x" | "X" => {
+                                if shift {
+                                    if let Some(ref mut ws) = self.workspace {
+                                        ws.select_left_activity("onetext.extensions");
+                                    }
+                                } else {
+                                    if let Some(ref mut ws) = self.workspace {
+                                        let id = ws.active_doc_id();
+                                        let mut cb = std::mem::take(&mut ws.clipboard);
+                                        if let Some(doc) = ws.doc_mut(id) {
+                                            doc.cut_to_clipboard(&mut cb);
+                                        }
+                                        ws.clipboard = cb;
+                                        ws.refresh_slash_menu_trigger();
+                                    }
+                                    self.ensure_active_cursor_visible();
+                                }
+                            }
+                            "v" | "V" => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    let id = ws.active_doc_id();
+                                    let mut cb = std::mem::take(&mut ws.clipboard);
+                                    if let Some(doc) = ws.doc_mut(id) {
+                                        doc.paste_from_clipboard(&mut cb);
+                                    }
+                                    ws.clipboard = cb;
+                                    ws.refresh_slash_menu_trigger();
+                                }
+                                self.ensure_active_cursor_visible();
+                            }
+                            "z" | "Z" => {
+                                if let Some(ref mut ws) = self.workspace
+                                    && let Some(doc) = ws.active_doc_mut()
+                                {
+                                    if shift {
+                                        doc.redo();
+                                    } else {
+                                        doc.undo();
+                                    }
+                                }
+                                self.ensure_active_cursor_visible();
+                            }
+                            "y" | "Y" => {
+                                if let Some(ref mut ws) = self.workspace
+                                    && let Some(doc) = ws.active_doc_mut()
+                                {
+                                    doc.redo();
+                                }
+                                self.ensure_active_cursor_visible();
+                            }
+                            "a" | "A" => {
+                                if let Some(ref mut ws) = self.workspace
+                                    && let Some(doc) = ws.active_doc_mut()
+                                {
+                                    doc.select_all();
+                                }
+                            }
+                            "d" | "D" => {
+                                if let Some(ref mut ws) = self.workspace
+                                    && let Some(doc) = ws.active_doc_mut()
+                                {
+                                    doc.select_word_or_next_occurrence();
+                                }
+                                self.ensure_active_cursor_visible();
+                            }
+                            "l" | "L" if shift => {
+                                if let Some(ref mut ws) = self.workspace
+                                    && let Some(doc) = ws.active_doc_mut()
+                                {
+                                    doc.select_all_occurrences();
+                                }
+                            }
+                            "/" => {
+                                if let Some(ref mut ws) = self.workspace
+                                    && let Some(doc) = ws.active_doc_mut()
+                                {
+                                    doc.toggle_line_comment();
+                                }
+                            }
+                            "b" | "B" => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    if alt {
+                                        ws.toggle_right_dock();
+                                    } else {
+                                        let md_has_sel = ws.active_doc().is_some_and(|d| {
+                                            d.is_markdown()
+                                                && (shift || !d.primary().is_empty(&d.snapshot()))
+                                        });
+                                        if md_has_sel {
+                                            if let Some(doc) = ws.active_doc_mut() {
+                                                doc.toggle_markdown_inline_delimiter("**");
+                                            }
+                                        } else {
+                                            ws.sidebar_visible = !ws.sidebar_visible;
+                                            ws.persist_now();
+                                        }
+                                    }
+                                }
+                            }
+                            "j" | "J" => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    ws.toggle_bottom_dock();
+                                }
+                            }
+                            "g" | "G" if shift => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    ws.select_left_activity("onetext.git");
+                                }
+                            }
+                            "i" | "I" => {
+                                if let Some(ref mut ws) = self.workspace
+                                    && let Some(doc) = ws.active_doc_mut()
+                                    && doc.is_markdown()
+                                {
+                                    doc.toggle_markdown_inline_delimiter("*");
+                                }
+                            }
+                            "e" | "E" => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    if shift {
+                                        ws.select_left_activity("onetext.explorer");
+                                    } else if let Some(doc) = ws.active_doc_mut()
+                                        && doc.is_markdown()
+                                    {
+                                        doc.toggle_markdown_inline_delimiter("`");
+                                    }
+                                }
+                            }
+                            "k" | "K" => {
+                                if let Some(ref mut ws) = self.workspace
+                                    && let Some(doc) = ws.active_doc_mut()
+                                    && doc.is_markdown()
+                                {
+                                    doc.wrap_markdown_link();
+                                }
+                            }
+                            "m" | "M" if shift => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    ws.cycle_markdown_view_mode();
+                                }
+                            }
+                            "\\" => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    ws.toggle_split_pane();
+                                }
+                            }
+                            "n" | "N" => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    if shift {
+                                        ws.prompt_new_folder();
+                                    } else {
+                                        ws.prompt_new_file();
+                                    }
+                                }
+                            }
+                            "t" | "T" => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    ws.create_untitled_tab();
+                                    self.update_window_title();
+                                }
+                            }
+                            "o" | "O" => {
+                                if shift {
+                                    if let Some(ref mut ws) = self.workspace {
+                                        ws.prompt_project_manager();
+                                    }
+                                } else {
+                                    self.trigger_native_folder_dialog();
+                                    return;
+                                }
+                            }
+                            "w" | "W" => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    let id = ws.active_doc_id();
+                                    ws.close_tab(id);
+                                    self.update_window_title();
+                                }
+                            }
+                            "s" | "S" => {
+                                if let Some(ref mut ws) = self.workspace {
+                                    let needs_path =
+                                        ws.active_doc().is_some_and(|d| d.file_path.is_none());
+                                    if needs_path {
+                                        ws.prompt_new_file();
+                                    } else if let Some(doc) = ws.active_doc_mut() {
+                                        match doc.save_to_disk() {
+                                            Ok(_) => ws.status_notice = Some("已保存".into()),
+                                            Err(e) => {
+                                                ws.status_notice = Some(format!("保存失败: {e}"))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "=" | "+" => {
+                                let img_zoomed = self
+                                    .workspace
+                                    .as_mut()
+                                    .and_then(|ws| ws.active_doc_mut())
+                                    .is_some_and(|d| d.adjust_image_zoom(1.25));
+                                if !img_zoomed {
+                                    self.logical_font_pt = (self.logical_font_pt + 1.0).min(42.0);
+                                    if let Some(ref mut shaper) = self.shaper {
+                                        shaper.set_font_size(
+                                            (self.logical_font_pt * self.scale_factor as f32)
+                                                .round(),
+                                        );
+                                    }
+                                }
+                            }
+                            "-" | "_" => {
+                                let img_zoomed = self
+                                    .workspace
+                                    .as_mut()
+                                    .and_then(|ws| ws.active_doc_mut())
+                                    .is_some_and(|d| d.adjust_image_zoom(0.80));
+                                if !img_zoomed {
+                                    self.logical_font_pt = (self.logical_font_pt - 1.0).max(9.0);
+                                    if let Some(ref mut shaper) = self.shaper {
+                                        shaper.set_font_size(
+                                            (self.logical_font_pt * self.scale_factor as f32)
+                                                .round(),
+                                        );
+                                    }
+                                }
+                            }
+                            "0" => {
+                                let img_reset = self
+                                    .workspace
+                                    .as_mut()
+                                    .and_then(|ws| ws.active_doc_mut())
+                                    .is_some_and(|d| d.set_image_zoom(None));
+                                if !img_reset {
+                                    self.logical_font_pt = BASE_FONT_SIZE_PT;
+                                    if let Some(ref mut shaper) = self.shaper {
+                                        shaper.set_font_size(
+                                            (self.logical_font_pt * self.scale_factor as f32)
+                                                .round(),
+                                        );
+                                    }
+                                }
+                            }
+                            _ => shortcut_handled = false,
+                        }
+
+                        if shortcut_handled {
+                            self.note_user_activity();
+                            return;
+                        }
+                    }
+                }
+
+                // Standard Editing & Cursor Navigation
+                let mut handled = true;
+                if let Some(ref mut ws) = self.workspace {
+                    let p_idx = ws.active_pane.min(ws.panes.len().saturating_sub(1));
+                    let dm_snapshot = ws.panes.get(p_idx).map(|p| p.display_map.clone());
+                    let page_rows = self
+                        .last_ui
+                        .panes
+                        .iter()
+                        .find(|p| p.pane_idx == p_idx)
+                        .and_then(|pl| {
+                            self.shaper
+                                .as_ref()
+                                .map(|s| (pl.rect.h / s.metrics().line_height_px) as i32)
+                        })
+                        .unwrap_or(28)
+                        .max(1);
+
+                    if let Some(doc) = ws.active_doc_mut()
+                        && doc.is_text_editable()
+                    {
+                        match event.logical_key {
+                            Key::Named(NamedKey::Escape) => doc.collapse_to_primary_cursor(),
+                            Key::Named(NamedKey::ArrowLeft) => {
+                                doc.move_cursors_horizontal(false, primary_mod, shift)
+                            }
+                            Key::Named(NamedKey::ArrowRight) => {
+                                doc.move_cursors_horizontal(true, primary_mod, shift)
+                            }
+                            Key::Named(NamedKey::ArrowUp) => {
+                                doc.move_cursors_vertical(shift, |r| {
+                                    dm_snapshot
+                                        .as_ref()
+                                        .map_or_else(|| r.saturating_sub(1), |dm| dm.step_visible_row(r, -1))
+                                })
+                            }
+                            Key::Named(NamedKey::ArrowDown) => {
+                                let max_r = doc.buffer.line_count().saturating_sub(1);
+                                doc.move_cursors_vertical(shift, |r| {
+                                    dm_snapshot
+                                        .as_ref()
+                                        .map_or_else(|| (r + 1).min(max_r), |dm| dm.step_visible_row(r, 1))
+                                })
+                            }
+                            Key::Named(NamedKey::PageUp) => {
+                                doc.move_cursors_vertical(shift, |r| {
+                                    dm_snapshot.as_ref().map_or_else(
+                                        || r.saturating_sub(page_rows as u32),
+                                        |dm| dm.step_visible_row(r, -page_rows),
+                                    )
+                                })
+                            }
+                            Key::Named(NamedKey::PageDown) => {
+                                let max_r = doc.buffer.line_count().saturating_sub(1);
+                                doc.move_cursors_vertical(shift, |r| {
+                                    dm_snapshot.as_ref().map_or_else(
+                                        || (r + page_rows as u32).min(max_r),
+                                        |dm| dm.step_visible_row(r, page_rows),
+                                    )
+                                })
+                            }
+                            Key::Named(NamedKey::Home) => {
+                                if primary_mod {
+                                    doc.set_single_cursor(0);
+                                } else {
+                                    doc.move_cursors_line_boundary(false, shift);
+                                }
+                            }
+                            Key::Named(NamedKey::End) => {
+                                if primary_mod {
+                                    doc.set_single_cursor(doc.buffer.len());
+                                } else {
+                                    doc.move_cursors_line_boundary(true, shift);
+                                }
+                            }
+                            Key::Named(NamedKey::Backspace) => doc.backspace(primary_mod),
+                            Key::Named(NamedKey::Delete) => doc.delete_forward(primary_mod),
+                            Key::Named(NamedKey::Enter) => doc.insert_newline_with_indent(),
+                            Key::Named(NamedKey::Tab) => {
+                                if !doc.navigate_markdown_table_cell(!shift) {
+                                    doc.insert_text("    ");
+                                }
+                            }
+                            _ => handled = false,
+                        }
+
+                        if !handled
+                            && !primary_mod
+                            && !alt
+                            && let Some(ref txt) = event.text
+                        {
+                            let clean: String = txt
+                                .chars()
+                                .filter(|&c| c >= ' ' && c != '\u{7f}')
+                                .collect();
+                            if !clean.is_empty() {
+                                doc.insert_text(&clean);
+                                handled = true;
+                            }
+                        }
+                    }
+
+                    if handled {
+                        ws.refresh_slash_menu_trigger();
+                    }
+                }
+
+                if handled {
+                    self.ensure_active_cursor_visible();
+                    self.note_user_activity();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos_px = position;
+                let mx = position.x as f32;
+                let my = position.y as f32;
+
+                // Cascading App Menu auto-switches active category on hover (Reference Image 2 UX!)
+                if let AppOverlayMenu::AppMenu { active_category } = self.overlay_menu
+                    && let Some((_, UiAction::HoverAppMenuCategory(cat))) = self
+                        .last_ui
+                        .hit_regions
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains(mx, my))
+                    && *cat != active_category
+                {
+                    self.overlay_menu = AppOverlayMenu::AppMenu {
+                        active_category: *cat,
+                    };
+                    if let Some(ref win) = self.window {
+                        win.request_redraw();
+                    }
+                }
+
+                // Update cursor icon based on hovered region
+                if let Some(ref win) = self.window {
+                    let over_button = self
+                        .last_ui
+                        .hit_regions
+                        .iter()
+                        .any(|(r, a)| r.contains(mx, my) && !matches!(a, UiAction::DismissOverlayMenu));
+                    let over_text_pane = self
+                        .last_ui
+                        .panes
+                        .iter()
+                        .any(|p| p.is_text_editor && p.rect.contains(mx, my));
+                    let icon = if self.block_drag.is_some() {
+                        CursorIcon::Grabbing
+                    } else if over_button {
+                        CursorIcon::Pointer
+                    } else if over_text_pane && !self.overlay_menu.is_open() {
+                        CursorIcon::Text
+                    } else {
+                        CursorIcon::Default
+                    };
+                    win.set_cursor(icon);
+                }
+
+                // Live Markdown Block Drag-and-Drop tracking (`⋮⋮`)
+                if let Some(ref mut drag) = self.block_drag {
+                    if let (Some(ws), Some(pl)) = (
+                        self.workspace.as_ref(),
+                        self.last_ui
+                            .panes
+                            .iter()
+                            .find(|p| p.pane_idx == drag.pane_idx)
+                            .copied(),
+                    ) && let Some(pane) = ws.panes.get(drag.pane_idx)
+                    {
+                        let rel_y = (my - pl.rect.y).max(0.0) as f64 + pane.scroll_y_px;
+                        let (row, _) = pane.display_map.row_at_pixel_y(rel_y);
+                        drag.drop_target_row = row;
+                    }
+                    if let Some(ref win) = self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+
+                // Mouse drag text selection
+                if let Some(p_idx) = self.mouse_selecting_pane
+                    && let Some(pl) = self.last_ui.panes.iter().find(|p| p.pane_idx == p_idx).copied()
+                    && let Some(off) = self.screen_pos_to_doc_offset(pl, mx, my)
+                    && let Some(ref mut ws) = self.workspace
+                    && let Some(doc) = ws.active_doc_mut()
+                {
+                    let snap = doc.snapshot();
+                    let idx = doc.primary_selection;
+                    doc.selections[idx].head = snap.anchor_after(off);
+                    self.ensure_active_cursor_visible();
+                    self.note_user_activity();
+                } else if self
+                    .last_ui
+                    .panes
+                    .iter()
+                    .any(|p| p.live_markdown && p.rect.contains(mx, my))
+                    || self
+                        .last_ui
+                        .hit_regions
+                        .iter()
+                        .any(|(r, _)| r.contains(mx, my))
+                {
+                    // Redraw on hover for block gutter handles & interactive buttons
+                    if let Some(ref win) = self.window {
+                        win.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => match state {
+                ElementState::Pressed => {
+                    let mx = self.cursor_pos_px.x as f32;
+                    let my = self.cursor_pos_px.y as f32;
+
+                    // Check hit regions front-to-back (`rev()` so close buttons & floating popups take precedence!)
+                    if let Some((_, action)) = self
+                        .last_ui
+                        .hit_regions
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains(mx, my))
+                        .cloned()
+                    {
+                        self.dispatch_ui_action(action);
+                        return;
+                    }
+
+                    // Otherwise check if click landed inside an editor pane
+                    if let Some(pl) = self
+                        .last_ui
+                        .panes
+                        .iter()
+                        .find(|p| p.rect.contains(mx, my))
+                        .copied()
+                    {
+                        if let Some(ref mut ws) = self.workspace {
+                            ws.active_pane = pl.pane_idx;
+                            ws.slash_menu = None;
+                        }
+                        if pl.is_text_editor
+                            && let Some(off) = self.screen_pos_to_doc_offset(pl, mx, my)
+                        {
+                            let now = Instant::now();
+                            let is_double_click = self.last_click.is_some_and(|(t, pos)| {
+                                now.duration_since(t) <= DOUBLE_CLICK_WINDOW
+                                    && (pos.x - self.cursor_pos_px.x).abs() < 6.0
+                                    && (pos.y - self.cursor_pos_px.y).abs() < 6.0
+                            });
+                            self.last_click = Some((now, self.cursor_pos_px));
+
+                            let alt = self.modifiers.alt_key();
+                            let shift = self.modifiers.shift_key();
+                            if let Some(ref mut ws) = self.workspace
+                                && let Some(doc) = ws.active_doc_mut()
+                            {
+                                if is_double_click {
+                                    let wr = doc.buffer.word_range_at(off);
+                                    doc.set_single_selection(wr.start, wr.end);
+                                    self.mouse_selecting_pane = None;
+                                } else if alt {
+                                    doc.toggle_cursor_at(off);
+                                    self.mouse_selecting_pane = None;
+                                } else if shift {
+                                    let snap = doc.snapshot();
+                                    let idx = doc.primary_selection;
+                                    doc.selections[idx].head = snap.anchor_after(off);
+                                    self.mouse_selecting_pane = Some(pl.pane_idx);
+                                } else {
+                                    doc.set_single_cursor(off);
+                                    self.mouse_selecting_pane = Some(pl.pane_idx);
+                                }
+                            }
+                            self.note_user_activity();
+                        }
+                    }
+                }
+                ElementState::Released => {
+                    self.mouse_selecting_pane = None;
+                    if let Some(drag) = self.block_drag.take()
+                        && let Some(ref mut ws) = self.workspace
+                    {
+                        ws.active_pane = drag.pane_idx.min(ws.panes.len().saturating_sub(1));
+                        if let Some(doc) = ws.active_doc_mut() {
+                            doc.move_markdown_block(drag.block_idx, drag.drop_target_row);
+                        }
+                        self.note_user_activity();
+                    }
+                }
+            },
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                let mx = self.cursor_pos_px.x as f32;
+                let my = self.cursor_pos_px.y as f32;
+                if let Some((_, target)) = self
+                    .last_ui
+                    .context_regions
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .cloned()
+                {
+                    if let Some(ref mut ws) = self.workspace {
+                        match &target {
+                            ContextTarget::File(p) | ContextTarget::Folder { path: p, .. } => {
+                                ws.file_tree.selected_path = Some(p.clone());
+                            }
+                            ContextTarget::EditorPane { pane_idx } => {
+                                ws.active_pane = *pane_idx;
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.overlay_menu = AppOverlayMenu::ContextMenu {
+                        x: mx,
+                        y: my,
+                        target,
+                    };
+                    self.note_user_activity();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let mx = self.cursor_pos_px.x as f32;
+                let my = self.cursor_pos_px.y as f32;
+                let (Some(ws), Some(shaper)) = (self.workspace.as_mut(), self.shaper.as_ref())
+                else {
+                    return;
+                };
+                let metrics = shaper.metrics();
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(lx, ly) => (
+                        -lx * metrics.cell_width_px * 3.0,
+                        -(ly as f64) * (metrics.line_height_px as f64) * 3.0,
+                    ),
+                    MouseScrollDelta::PixelDelta(px) => (-px.x as f32, -px.y),
+                };
+
+                // Scroll Left Dock if hovered (Explorer file tree scrolls when Explorer is active)
+                if let Some(sb_rect) = self.last_ui.sidebar_rect
+                    && sb_rect.contains(mx, my)
+                {
+                    if ws.docks.active_left_panel == "onetext.explorer" {
+                        let row_h = (metrics.line_height_px * 1.20).round();
+                        let max_sb =
+                            ((ws.file_tree.entries().len() as f32) * row_h - sb_rect.h * 0.5)
+                                .max(0.0);
+                        ws.file_tree.scroll_y_px =
+                            (ws.file_tree.scroll_y_px + dy as f32).clamp(0.0, max_sb);
+                        if let Some(ref win) = self.window {
+                            win.request_redraw();
+                        }
+                    }
+                    return;
+                }
+
+                // Scroll hovered (or active) Editor Pane
+                let target_pane = self
+                    .last_ui
+                    .panes
+                    .iter()
+                    .find(|p| p.rect.contains(mx, my))
+                    .copied()
+                    .or_else(|| {
+                        self.last_ui
+                            .panes
+                            .iter()
+                            .find(|p| p.pane_idx == ws.active_pane)
+                            .copied()
+                    });
+
+                if let Some(pl) = target_pane {
+                    if !pl.is_text_editor {
+                        // Smooth MouseWheel zoom inside GPU Image Preview tab!
+                        if let Some(doc_id) = ws.panes.get(pl.pane_idx).map(|p| p.doc_id)
+                            && let Some(doc) = ws.doc_mut(doc_id)
+                            && dy.abs() > 0.1
+                            && doc.adjust_image_zoom(if dy < 0.0 { 1.12 } else { 0.89 })
+                            && let Some(ref win) = self.window
+                        {
+                            win.request_redraw();
+                        }
+                        return;
+                    }
+                    let doc_max_cols = ws
+                        .panes
+                        .get(pl.pane_idx)
+                        .and_then(|p| ws.doc(p.doc_id))
+                        .map_or(0.0, |d| d.buffer.max_line_bytes() as f32 + 8.0);
+                    if let Some(pane) = ws.panes.get_mut(pl.pane_idx) {
+                        let max_y = (pane.display_map.total_height_px() - (pl.rect.h as f64) * 0.5)
+                            .max(0.0);
+                        pane.scroll_y_px = (pane.scroll_y_px + dy).clamp(0.0, max_y);
+
+                        if !pl.live_markdown {
+                            let max_x =
+                                (doc_max_cols * metrics.cell_width_px - pl.rect.w * 0.5).max(0.0);
+                            pane.scroll_x_px = (pane.scroll_x_px + dx).clamp(0.0, max_x);
+                        }
+                        if let Some(ref win) = self.window {
+                            win.request_redraw();
+                        }
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_now(event_loop);
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.pending_quit {
+            event_loop.exit();
+            return;
+        }
+        let now = Instant::now();
+        if !self.focused || now.duration_since(self.last_input_time) >= CURSOR_BLINK_IDLE_STOP {
+            if !self.cursor_visible && self.focused {
+                self.cursor_visible = true;
+                if let Some(ref win) = self.window {
+                    win.request_redraw();
+                }
+            }
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+
+        if now >= self.next_blink_deadline {
+            self.cursor_visible = !self.cursor_visible;
+            self.next_blink_deadline = now + CURSOR_BLINK_INTERVAL;
+            if let Some(ref win) = self.window {
+                win.request_redraw();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_blink_deadline));
+    }
+}
+
+fn install_crash_diagnostic_hook() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let log_dir = default_cache_dir();
+        let _ = std::fs::create_dir_all(&log_dir);
+        let msg = format!("OneText panic diagnostic:\n{info}\n");
+        let _ = std::fs::write(log_dir.join("last_crash.log"), &msg);
+        prev_hook(info);
+    }));
+}
+
+fn spawn_native_folder_picker(
+    proxy: EventLoopProxy<AppUserEvent>,
+    start_dir: Option<PathBuf>,
+) {
+    std::thread::spawn(move || {
+        use std::process::Command;
+
+        #[cfg(target_os = "linux")]
+        {
+            let dir_arg = start_dir
+                .as_ref()
+                .map(|p| format!("{}/", p.display()))
+                .unwrap_or_default();
+
+            // 1. Try GTK `zenity` native graphical folder chooser
+            let mut zenity_cmd = Command::new("zenity");
+            zenity_cmd
+                .arg("--file-selection")
+                .arg("--directory")
+                .arg("--title=选择要打开的项目目录 — OneText");
+            if !dir_arg.is_empty() {
+                zenity_cmd.arg(format!("--filename={dir_arg}"));
+            }
+            if let Ok(output) = zenity_cmd.output() {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let p = PathBuf::from(&chosen);
+                    if !chosen.is_empty() && p.is_dir() {
+                        let _ = proxy.send_event(AppUserEvent::FolderPicked(p));
+                    }
+                }
+                // User either picked a directory or cancelled the dialog cleanly
+                return;
+            }
+
+            // 2. Try KDE `kdialog`
+            let mut kdialog_cmd = Command::new("kdialog");
+            kdialog_cmd.arg("--getexistingdirectory");
+            if let Some(ref p) = start_dir {
+                kdialog_cmd.arg(p);
+            }
+            if let Ok(output) = kdialog_cmd.output() {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let p = PathBuf::from(&chosen);
+                    if !chosen.is_empty() && p.is_dir() {
+                        let _ = proxy.send_event(AppUserEvent::FolderPicked(p));
+                    }
+                }
+                return;
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(output) = Command::new("osascript")
+                .arg("-e")
+                .arg("POSIX path of (choose folder with prompt \"选择要打开的项目目录 — OneText\")")
+                .output()
+            {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let p = PathBuf::from(&chosen);
+                    if !chosen.is_empty() && p.is_dir() {
+                        let _ = proxy.send_event(AppUserEvent::FolderPicked(p));
+                    }
+                }
+                return;
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }";
+            if let Ok(output) = Command::new("powershell")
+                .args(["-NoProfile", "-Command", script])
+                .output()
+            {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let p = PathBuf::from(&chosen);
+                    if !chosen.is_empty() && p.is_dir() {
+                        let _ = proxy.send_event(AppUserEvent::FolderPicked(p));
+                    }
+                }
+                return;
+            }
+        }
+
+        let _ = start_dir;
+        // Fallback to built-in 120Hz GPU Interactive Folder Browser Modal
+        let _ = proxy.send_event(AppUserEvent::FallbackInAppFolderBrowser);
+    });
+}
+
+fn load_embedded_window_icon() -> Option<winit::window::Icon> {
+    const ICON_64_PNG: &[u8] = include_bytes!("../../../assets/icons/onetext-64.png");
+    let img = image::load_from_memory(ICON_64_PNG).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+fn install_cross_platform_desktop_launcher() -> Result<(), String> {
+    let exe_path = std::env::current_exe().map_err(|e| format!("无法获取当前可执行文件路径: {e}"))?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = PathBuf::from(
+            std::env::var("HOME").map_err(|_| "未找到 $HOME 环境变量".to_string())?,
+        );
+        let bin_dir = home.join(".local/bin");
+        let target_bin = bin_dir.join("onetext");
+        std::fs::create_dir_all(&bin_dir).map_err(|e| format!("创建 ~/.local/bin 失败: {e}"))?;
+
+        if std::fs::canonicalize(&exe_path).ok() != std::fs::canonicalize(&target_bin).ok() {
+            let tmp_bin = bin_dir.join(".onetext.install.tmp");
+            std::fs::copy(&exe_path, &tmp_bin)
+                .map_err(|e| format!("复制可执行文件失败: {e}"))?;
+            let _ = std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755));
+            std::fs::rename(&tmp_bin, &target_bin)
+                .map_err(|e| format!("安装 ~/.local/bin/onetext 失败: {e}"))?;
+        }
+
+        let icon_base = home.join(".local/share/icons/hicolor");
+        let scalable_dir = icon_base.join("scalable/apps");
+        std::fs::create_dir_all(&scalable_dir).map_err(|e| e.to_string())?;
+        std::fs::write(
+            scalable_dir.join("dev.onetext.OneText.svg"),
+            include_bytes!("../../../assets/icons/onetext.svg"),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let png_assets: &[(u32, &[u8])] = &[
+            (16, include_bytes!("../../../assets/icons/onetext-16.png")),
+            (32, include_bytes!("../../../assets/icons/onetext-32.png")),
+            (48, include_bytes!("../../../assets/icons/onetext-48.png")),
+            (64, include_bytes!("../../../assets/icons/onetext-64.png")),
+            (128, include_bytes!("../../../assets/icons/onetext-128.png")),
+            (256, include_bytes!("../../../assets/icons/onetext-256.png")),
+            (512, include_bytes!("../../../assets/icons/onetext-512.png")),
+        ];
+        for &(sz, bytes) in png_assets {
+            let dir = icon_base.join(format!("{sz}x{sz}/apps"));
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join("dev.onetext.OneText.png"), bytes)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let apps_dir = home.join(".local/share/applications");
+        std::fs::create_dir_all(&apps_dir).map_err(|e| e.to_string())?;
+        let desktop_tpl = include_str!("../../../packaging/linux/dev.onetext.OneText.desktop");
+        let desktop_body = desktop_tpl.replace("__ONETEXT_EXEC__", &target_bin.to_string_lossy());
+        let desktop_file = apps_dir.join("dev.onetext.OneText.desktop");
+        std::fs::write(&desktop_file, desktop_body).map_err(|e| e.to_string())?;
+
+        let _ = std::process::Command::new("update-desktop-database")
+            .arg(&apps_dir)
+            .status();
+        let _ = std::process::Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t"])
+            .arg(&icon_base)
+            .status();
+
+        println!("✓ OneText 桌面应用图标与启动器已安装 (Linux / SpinelOS):");
+        println!("  可执行文件 : {}", target_bin.display());
+        println!("  应用入口   : {}", desktop_file.display());
+        println!("  图标主题   : {}/{{scalable,16x16..512x512}}/apps/dev.onetext.OneText", icon_base.display());
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = PathBuf::from(
+            std::env::var("HOME").map_err(|_| "未找到 $HOME 环境变量".to_string())?,
+        );
+        let app_dir = home.join("Applications/OneText.app/Contents");
+        let macos_dir = app_dir.join("MacOS");
+        let res_dir = app_dir.join("Resources");
+        std::fs::create_dir_all(&macos_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&res_dir).map_err(|e| e.to_string())?;
+
+        let dst_bin = macos_dir.join("onetext");
+        std::fs::copy(&exe_path, &dst_bin).map_err(|e| e.to_string())?;
+        let _ = std::fs::set_permissions(&dst_bin, std::fs::Permissions::from_mode(0o755));
+        std::fs::write(
+            res_dir.join("onetext.icns"),
+            include_bytes!("../../../assets/icons/onetext.icns"),
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(
+            app_dir.join("Info.plist"),
+            include_str!("../../../packaging/macos/Info.plist"),
+        )
+        .map_err(|e| e.to_string())?;
+        println!("✓ OneText.app 已安装至 ~/Applications/OneText.app");
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let local_app = PathBuf::from(
+            std::env::var("LOCALAPPDATA")
+                .map_err(|_| "未找到 %LOCALAPPDATA% 环境变量".to_string())?,
+        );
+        let install_dir = local_app.join("Programs\\OneText");
+        std::fs::create_dir_all(&install_dir).map_err(|e| e.to_string())?;
+        let dst_exe = install_dir.join("onetext.exe");
+        if std::fs::canonicalize(&exe_path).ok() != std::fs::canonicalize(&dst_exe).ok() {
+            std::fs::copy(&exe_path, &dst_exe).map_err(|e| e.to_string())?;
+        }
+        let dst_ico = install_dir.join("onetext.ico");
+        std::fs::write(&dst_ico, include_bytes!("../../../assets/icons/onetext.ico"))
+            .map_err(|e| e.to_string())?;
+
+        let ps = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $dirs = @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')); \
+             foreach ($d in $dirs) {{ \
+               $s = $ws.CreateShortcut((Join-Path $d 'OneText.lnk')); \
+               $s.TargetPath = '{}'; \
+               $s.IconLocation = '{},0'; \
+               $s.Save(); \
+             }}",
+            dst_exe.display(),
+            dst_ico.display()
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .status();
+        println!("✓ OneText 已安装至桌面与开始菜单: {}", dst_exe.display());
+        return Ok(());
+    }
+
+    #[allow(unreachable_code)]
+    Err("当前操作系统暂不支持自动安装桌面图标".into())
+}
+
+fn main() {
+    install_crash_diagnostic_hook();
+    let boot_start = Instant::now();
+    let opts = CliOptions::parse();
+
+    if opts.install_desktop {
+        if let Err(err) = install_cross_platform_desktop_launcher() {
+            eprintln!("安装桌面图标失败: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if opts.bench_gpu {
+        if let Err(err) = run_headless_gpu_benchmark(opts.target_path.as_deref()) {
+            eprintln!("Headless GPU benchmark failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let event_loop = EventLoop::<AppUserEvent>::with_user_event()
+        .build()
+        .expect("Failed to create winit EventLoop");
+    let proxy = event_loop.create_proxy();
+    let mut app = OneTextApp::new(boot_start, &opts, proxy);
+    if let Err(err) = event_loop.run_app(&mut app) {
+        eprintln!("EventLoop exited with error: {err}");
+        std::process::exit(1);
+    }
+}

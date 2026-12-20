@@ -1,0 +1,17 @@
+[package]
+name = "onetext-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+etagere.workspace = true
+image.workspace = true
+memmap2.workspace = true
+pollster.workspace = true
+rustc-hash.workspace = true
+swash.workspace = true
+unicode-width.workspace = true
+wgpu.workspace = true
+winit.workspace = true

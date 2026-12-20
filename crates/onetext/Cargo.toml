@@ -1,0 +1,15 @@
+[package]
+name = "onetext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image.workspace = true
+onetext-display-map = { path = "../onetext-display-map" }
+onetext-gpu = { path = "../onetext-gpu" }
+onetext-markdown = { path = "../onetext-markdown" }
+onetext-rope = { path = "../onetext-rope" }
+onetext-syntax = { path = "../onetext-syntax" }
+onetext-workspace = { path = "../onetext-workspace" }
+winit.workspace = true

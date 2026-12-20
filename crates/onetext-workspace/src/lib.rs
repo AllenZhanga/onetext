@@ -1,0 +1,1469 @@
+//! Workspace orchestrator for OneText: Multi-Tab & Split Panes, Multi-Cursor & Undo/Redo Documents,
+//! OS Clipboard, Folder Explorer CRUD (`notify` live watch), `Ctrl+P` Fuzzy Finder, `Ctrl+F` Search,
+//! `/` Slash Menu state, and Hot-Exit crash recovery persistence.
+
+mod clipboard;
+mod document;
+mod extension;
+mod file_inspect;
+mod file_tree;
+mod finder;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use onetext_display_map::{DisplayMap, MarkdownViewMode};
+use onetext_markdown::{SlashCommand, filter_slash_commands};
+use onetext_syntax::LanguageId;
+use serde::{Deserialize, Serialize};
+
+pub use clipboard::ClipboardHub;
+pub use document::{DocId, Document, DocumentViewKind, Selection, TAB_SPACES};
+pub use extension::{
+    ActivityIconId, DockSlot, ExtensionRegistry, PanelDescriptor, PluginRecord, WorkbenchDockState,
+};
+pub use file_inspect::{
+    FileIconKind, FileOpenDisposition, MAX_DIRECT_OPEN_BYTES, classify_file_icon, format_file_size,
+    inspect_file_for_open,
+};
+pub use file_tree::{FileTree, FlatTreeEntry, ProjectRoot};
+pub use finder::{FuzzyMatch, fuzzy_match_files, fuzzy_match_multi_projects};
+
+/// Resolves the cross-platform persistent user config directory for OneText
+/// (`~/.config/onetext` on Linux/SpinelOS, `~/Library/Application Support/onetext` on macOS,
+/// `%APPDATA%\onetext` on Windows, or `$ONETEXT_CONFIG_DIR` when overridden).
+pub fn default_config_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("ONETEXT_CONFIG_DIR")
+        && !override_dir.trim().is_empty()
+    {
+        return PathBuf::from(override_dir);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Library/Application Support/onetext");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("onetext");
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("onetext");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("onetext");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".config/onetext");
+    }
+    std::env::temp_dir().join("onetext-config")
+}
+
+/// Independent viewport pane mounted onto a [`DocId`] (enables zero-copy Split Panes & Markdown Split Sync).
+pub struct EditorPane {
+    pub doc_id: DocId,
+    pub display_map: DisplayMap,
+    /// Optional per-pane Markdown view override (used in `SplitSync` so Pane 0 = Raw and Pane 1 = Live).
+    pub md_mode_override: Option<MarkdownViewMode>,
+    pub scroll_y_px: f64,
+    pub scroll_x_px: f32,
+}
+
+impl EditorPane {
+    pub fn new(doc_id: DocId, base_line_h: f32, row_count: u32, version: u64) -> Self {
+        Self {
+            doc_id,
+            display_map: DisplayMap::new_uniform(base_line_h, row_count, version),
+            md_mode_override: None,
+            scroll_y_px: 0.0,
+            scroll_x_px: 0.0,
+        }
+    }
+}
+
+/// Active floating modal / prompt in the workspace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceModal {
+    #[default]
+    None,
+    FuzzyFinder {
+        query: String,
+        selected: usize,
+    },
+    InFileSearch {
+        query: String,
+    },
+    NewFile {
+        base_dir: PathBuf,
+        input: String,
+    },
+    NewFolder {
+        base_dir: PathBuf,
+        input: String,
+    },
+    RenameEntry {
+        target: PathBuf,
+        input: String,
+    },
+    ConfirmDelete {
+        target: PathBuf,
+    },
+    OpenFolder {
+        current_dir: PathBuf,
+        subdirs: Vec<PathBuf>,
+        selected: usize,
+    },
+    ProjectManager {
+        selected: usize,
+    },
+}
+
+/// Active `/` Slash Command menu state in Live Markdown Mode.
+#[derive(Clone, Debug)]
+pub struct SlashMenuState {
+    pub slash_byte_offset: usize,
+    pub query: String,
+    pub selected: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HotExitTab {
+    file_path: Option<PathBuf>,
+    title: String,
+    dirty: bool,
+    unsaved_content: Option<String>,
+    cursor_offset: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WorkspacePersistedState {
+    #[serde(default = "default_state_version")]
+    version: u32,
+    #[serde(default)]
+    projects: Vec<PathBuf>,
+    #[serde(default)]
+    recent_projects: Vec<PathBuf>,
+    #[serde(default)]
+    expanded_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    selected_path: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    sidebar_visible: bool,
+    #[serde(default)]
+    docks: WorkbenchDockState,
+    #[serde(default)]
+    active_tab_idx: usize,
+    #[serde(default)]
+    tabs: Vec<HotExitTab>,
+}
+
+const fn default_state_version() -> u32 {
+    2
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct LegacyHotExitSession {
+    workspace_root: Option<PathBuf>,
+    sidebar_visible: bool,
+    active_tab_idx: usize,
+    tabs: Vec<HotExitTab>,
+}
+
+/// Top-level application workspace state.
+pub struct Workspace {
+    pub file_tree: FileTree,
+    pub extensions: ExtensionRegistry,
+    pub docks: WorkbenchDockState,
+    pub sidebar_visible: bool,
+    pub sidebar_width_px: f32,
+
+    documents: Vec<Document>,
+    next_doc_seq: usize,
+    pub tabs: Vec<DocId>,
+
+    pub panes: Vec<EditorPane>,
+    pub active_pane: usize,
+    /// True when the extra split pane was auto-opened specifically by `MarkdownViewMode::SplitSync`.
+    auto_md_split_active: bool,
+
+    pub clipboard: ClipboardHub,
+    pub modal: WorkspaceModal,
+    pub slash_menu: Option<SlashMenuState>,
+    pub status_notice: Option<String>,
+    pub config_dir: Option<PathBuf>,
+}
+
+impl Workspace {
+    /// Bootstraps the workspace from an optional CLI file/folder path and persistent config directory.
+    pub fn bootstrap(cli_target: Option<&Path>, config_dir: Option<&Path>) -> Self {
+        let mut ws = Self {
+            file_tree: FileTree::new(None),
+            extensions: ExtensionRegistry::new(config_dir),
+            docks: WorkbenchDockState::default(),
+            sidebar_visible: true,
+            sidebar_width_px: 260.0,
+            documents: Vec::new(),
+            next_doc_seq: 1,
+            tabs: Vec::new(),
+            panes: Vec::new(),
+            active_pane: 0,
+            auto_md_split_active: false,
+            clipboard: ClipboardHub::new(),
+            modal: WorkspaceModal::None,
+            slash_menu: None,
+            status_notice: None,
+            config_dir: config_dir.map(Path::to_path_buf),
+        };
+
+        let restored = if let Some(cdir) = config_dir {
+            ws.try_restore_state(cdir)
+        } else {
+            false
+        };
+        ws.sanitize_dock_active_panels();
+
+        if let Some(target) = cli_target {
+            if let Some(proj_root) = FileTree::resolve_initial_root(Some(target)) {
+                let _ = ws.file_tree.add_project(proj_root);
+            }
+            if !target.is_dir() {
+                let _ = ws.open_or_focus_file(target.to_path_buf());
+            }
+        } else if !restored
+            && let Some(initial_root) = FileTree::resolve_initial_root(None)
+        {
+            let _ = ws.file_tree.add_project(initial_root);
+        }
+
+        if ws.tabs.is_empty() {
+            ws.open_welcome_document();
+        }
+
+        ws.persist_now();
+        ws
+    }
+
+    /// Mounts a project directory alongside existing open projects and immediately persists workspace state.
+    pub fn add_project_dir(&mut self, dir: PathBuf) -> Option<PathBuf> {
+        let added = self.file_tree.add_project(dir)?;
+        self.sidebar_visible = true;
+        self.docks.active_left_panel = "onetext.explorer".into();
+        let name = added
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("项目")
+            .to_string();
+        self.status_notice = Some(format!("已打开项目: {name}"));
+        self.persist_now();
+        Some(added)
+    }
+
+    // ========================================================================
+    // 4-Zone Extensible Dock & Plugin Switching
+    // ========================================================================
+
+    fn sanitize_dock_active_panels(&mut self) {
+        if self
+            .extensions
+            .panel_by_id(&self.docks.active_left_panel)
+            .is_none_or(|p| p.slot != DockSlot::LeftPrimary)
+        {
+            self.docks.active_left_panel = "onetext.explorer".into();
+        }
+        if self
+            .extensions
+            .panel_by_id(&self.docks.active_bottom_panel)
+            .is_none_or(|p| p.slot != DockSlot::BottomPanel)
+        {
+            self.docks.active_bottom_panel = "onetext.terminal".into();
+        }
+        if self
+            .extensions
+            .panel_by_id(&self.docks.active_right_panel)
+            .is_none_or(|p| p.slot != DockSlot::RightAuxiliary)
+        {
+            self.docks.active_right_panel = "onetext.browser".into();
+        }
+    }
+
+    /// VS Code-style Activity Bar tab click:
+    /// - Clicking the already-active panel while the left dock is open collapses the left dock.
+    /// - Clicking any other panel activates it and expands the left dock.
+    pub fn select_left_activity(&mut self, panel_id: &str) {
+        if self.sidebar_visible && self.docks.active_left_panel == panel_id {
+            self.sidebar_visible = false;
+        } else {
+            self.docks.active_left_panel = panel_id.to_string();
+            self.sidebar_visible = true;
+        }
+        self.sanitize_dock_active_panels();
+        self.persist_now();
+    }
+
+    pub fn toggle_bottom_dock(&mut self) {
+        self.docks.bottom_visible = !self.docks.bottom_visible;
+        self.persist_now();
+    }
+
+    pub fn select_bottom_panel(&mut self, panel_id: &str) {
+        self.docks.active_bottom_panel = panel_id.to_string();
+        self.docks.bottom_visible = true;
+        self.sanitize_dock_active_panels();
+        self.persist_now();
+    }
+
+    pub fn toggle_right_dock(&mut self) {
+        self.docks.right_visible = !self.docks.right_visible;
+        self.persist_now();
+    }
+
+    pub fn select_right_panel(&mut self, panel_id: &str) {
+        self.docks.active_right_panel = panel_id.to_string();
+        self.docks.right_visible = true;
+        self.sanitize_dock_active_panels();
+        self.persist_now();
+    }
+
+    /// Rescans `<config_dir>/plugins/*/plugin.toml` for external extensions at runtime.
+    pub fn reload_plugins(&mut self) {
+        self.extensions.reload_external_plugins();
+        self.sanitize_dock_active_panels();
+        let ext_count = self.extensions.plugins().iter().filter(|p| !p.builtin).count();
+        self.status_notice = Some(format!(
+            "扩展注册表已刷新（内置模块 + {ext_count} 个外部插件）"
+        ));
+    }
+
+    /// Detaches a mounted project from the sidebar (without deleting files on disk) and persists immediately.
+    pub fn remove_project_dir(&mut self, project_path: &Path) -> bool {
+        let name = project_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("项目")
+            .to_string();
+        let removed = self.file_tree.remove_project(project_path);
+        if removed {
+            self.status_notice = Some(format!("已从工作台移除项目: {name}（历史记录已保留）"));
+            self.persist_now();
+        }
+        removed
+    }
+
+    /// Removes a path from historical `recent_projects` and persists immediately.
+    pub fn forget_recent_project(&mut self, project_path: &Path) {
+        self.file_tree.forget_recent_project(project_path);
+        self.persist_now();
+    }
+
+    /// Persists workspace state immediately if `self.config_dir` is configured.
+    pub fn persist_now(&self) {
+        if let Some(ref cdir) = self.config_dir {
+            self.save_state(cdir);
+        }
+    }
+
+    fn alloc_doc_id(&mut self) -> DocId {
+        let id = DocId(self.next_doc_seq);
+        self.next_doc_seq += 1;
+        id
+    }
+
+    pub fn open_welcome_document(&mut self) -> DocId {
+        let welcome_md = concat!(
+            "# OneText (M1 + M2) — 极速代码与飞书级 Markdown 统一工作台\n",
+            "\n",
+            "> [!TIP] 核心快捷键速览\n",
+            "> `Ctrl+B` 侧边栏 / Markdown 加粗 · `Ctrl+P` 模糊搜文件 · `Ctrl+F` 页内搜索 · `Ctrl+\\` 分屏 · `Ctrl+Shift+M` 切换 融合块/纯源码/双栏对照\n",
+            "\n",
+            "## 1. 交互式待办与 `/` 斜杠命令\n",
+            "\n",
+            "- [x] 系统剪贴板 `Ctrl+C / Ctrl+X / Ctrl+V`（无选区时自动剪切/复制整行）与 `O(1)` 撤销 `Ctrl+Z`\n",
+            "- [x] 左侧文件夹管理器（点击打开、展开折叠、`+File` 新建文件、`+Dir` 新建目录、`Ren` 重命名、`Del` 删除）\n",
+            "- [ ] 试着直接点击左侧复选框，或在下方空行输入 `/` 呼出斜杠块菜单！\n",
+            "\n",
+            "## 2. 嵌入式满血代码块（Tree-sitter 实时高亮）\n",
+            "\n",
+            "```rust\n",
+            "pub fn render_frame(rope: &Rope, anchors: &[Anchor]) -> Result<u64, &'static str> {\n",
+            "    // 支持 Ctrl+D 多光标选词、Ctrl+/ 注释切换与 120Hz 极速滚动\n",
+            "    Ok(rope.len() as u64)\n",
+            "}\n",
+            "```\n",
+            "\n",
+            "## 3. 原生 GPU 可视表格（点击单元格编辑，`Tab` 跳格/自动增行）\n",
+            "\n",
+            "| 模块 | 核心能力 | 实测帧耗时 |\n",
+            "| :--- | :--- | ---: |\n",
+            "| onetext-rope | SumTree + Anchor + 100MB mmap | 15 us |\n",
+            "| onetext-markdown | 纯 GFM 所见即所得 + / 命令 | 135 us |\n",
+        );
+
+        let id = self.alloc_doc_id();
+        let doc = Document::new_untitled(id, "WELCOME.md", welcome_md, LanguageId::Markdown);
+        self.register_and_focus_doc(doc);
+        id
+    }
+
+    fn register_and_focus_doc(&mut self, doc: Document) {
+        let id = doc.id;
+        let rows = doc.buffer.line_count();
+        let ver = doc.buffer.version();
+        self.documents.push(doc);
+        if !self.tabs.contains(&id) {
+            self.tabs.push(id);
+        }
+        if self.panes.is_empty() {
+            self.panes.push(EditorPane::new(id, 22.0, rows, ver));
+            self.active_pane = 0;
+        } else {
+            let p_idx = self.active_pane.min(self.panes.len() - 1);
+            self.panes[p_idx].doc_id = id;
+            self.panes[p_idx].scroll_y_px = 0.0;
+            self.panes[p_idx].scroll_x_px = 0.0;
+            self.panes[p_idx].md_mode_override = None;
+        }
+        self.sync_markdown_split_panes();
+    }
+
+    /// Opens `path` from disk (or focuses its existing tab if already open!).
+    pub fn open_or_focus_file(&mut self, path: PathBuf) -> Result<DocId, String> {
+        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if let Some(existing) = self.documents.iter().find(|d| {
+            d.file_path
+                .as_ref()
+                .is_some_and(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canonical)
+        }) {
+            let id = existing.id;
+            self.focus_doc(id);
+            self.file_tree.reveal_path(&canonical);
+            return Ok(id);
+        }
+
+        let id = self.alloc_doc_id();
+        let doc = Document::open_file(id, canonical.clone())
+            .map_err(|e| format!("无法打开 {}: {e}", canonical.display()))?;
+        self.register_and_focus_doc(doc);
+        self.file_tree.reveal_path(&canonical);
+        self.persist_now();
+        Ok(id)
+    }
+
+    pub fn create_untitled_tab(&mut self) -> DocId {
+        let id = self.alloc_doc_id();
+        let title = format!("untitled-{}.md", id.0);
+        let doc = Document::new_untitled(id, title, "", LanguageId::Markdown);
+        self.register_and_focus_doc(doc);
+        id
+    }
+
+    pub fn focus_doc(&mut self, id: DocId) {
+        if !self.documents.iter().any(|d| d.id == id) {
+            return;
+        }
+        if !self.tabs.contains(&id) {
+            self.tabs.push(id);
+        }
+        if self.panes.is_empty() {
+            self.panes.push(EditorPane::new(id, 22.0, 1, 0));
+            self.active_pane = 0;
+        } else {
+            let idx = self.active_pane.min(self.panes.len() - 1);
+            self.panes[idx].doc_id = id;
+            self.panes[idx].md_mode_override = None;
+        }
+        self.slash_menu = None;
+        self.sync_markdown_split_panes();
+    }
+
+    pub fn close_tab(&mut self, id: DocId) {
+        let Some(tab_pos) = self.tabs.iter().position(|&t| t == id) else {
+            return;
+        };
+        self.tabs.remove(tab_pos);
+        self.documents.retain(|d| d.id != id);
+
+        if self.tabs.is_empty() {
+            self.panes.clear();
+            self.auto_md_split_active = false;
+            self.open_welcome_document();
+            self.persist_now();
+            return;
+        }
+
+        let fallback = self.tabs[tab_pos.min(self.tabs.len() - 1)];
+        for pane in &mut self.panes {
+            if pane.doc_id == id {
+                pane.doc_id = fallback;
+                pane.scroll_y_px = 0.0;
+                pane.scroll_x_px = 0.0;
+                pane.md_mode_override = None;
+            }
+        }
+        self.sync_markdown_split_panes();
+        self.persist_now();
+    }
+
+    pub fn cycle_tab(&mut self, forward: bool) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let cur_id = self.active_doc_id();
+        let pos = self.tabs.iter().position(|&t| t == cur_id).unwrap_or(0);
+        let next = if forward {
+            (pos + 1) % self.tabs.len()
+        } else {
+            (pos + self.tabs.len() - 1) % self.tabs.len()
+        };
+        self.focus_doc(self.tabs[next]);
+    }
+
+    /// `Ctrl + \`: Toggles side-by-side Split Pane editing!
+    pub fn toggle_split_pane(&mut self) {
+        self.auto_md_split_active = false;
+        if self.panes.len() > 1 {
+            let keep = self.active_pane.min(self.panes.len() - 1);
+            let mut kept_pane = self.panes.swap_remove(keep);
+            kept_pane.md_mode_override = None;
+            self.panes.clear();
+            self.panes.push(kept_pane);
+            self.active_pane = 0;
+            if let Some(doc) = self.active_doc_mut()
+                && doc.md_view_mode == MarkdownViewMode::SplitSync
+            {
+                doc.md_view_mode = MarkdownViewMode::LiveBlock;
+            }
+        } else if let Some(first) = self.panes.first() {
+            let clone_pane = EditorPane {
+                doc_id: first.doc_id,
+                display_map: first.display_map.clone(),
+                md_mode_override: None,
+                scroll_y_px: first.scroll_y_px,
+                scroll_x_px: first.scroll_x_px,
+            };
+            self.panes.push(clone_pane);
+            self.active_pane = 1;
+        }
+    }
+
+    /// `Ctrl + Shift + M`: Zero-overhead `0ms` cycle between Markdown `LiveBlock` -> `RawSource` -> `SplitSync`!
+    pub fn cycle_markdown_view_mode(&mut self) {
+        let Some(doc) = self.active_doc_mut() else {
+            return;
+        };
+        if !doc.is_markdown() {
+            return;
+        }
+        doc.md_view_mode = doc.md_view_mode.cycle_next();
+        self.slash_menu = None;
+        self.sync_markdown_split_panes();
+    }
+
+    /// Automatically manages dual-pane zero-copy projection when `MarkdownViewMode::SplitSync` is selected.
+    pub fn sync_markdown_split_panes(&mut self) {
+        let active_id = self.active_doc_id();
+        let mode = self
+            .doc(active_id)
+            .filter(|d| d.is_markdown())
+            .map(|d| d.md_view_mode);
+
+        if mode == Some(MarkdownViewMode::SplitSync) {
+            if self.panes.len() == 1 {
+                self.panes[0].md_mode_override = Some(MarkdownViewMode::RawSource);
+                let live_pane = EditorPane {
+                    doc_id: active_id,
+                    display_map: self.panes[0].display_map.clone(),
+                    md_mode_override: Some(MarkdownViewMode::LiveBlock),
+                    scroll_y_px: self.panes[0].scroll_y_px,
+                    scroll_x_px: 0.0,
+                };
+                self.panes.push(live_pane);
+                self.auto_md_split_active = true;
+            } else if self.panes.len() >= 2 && self.auto_md_split_active {
+                self.panes[0].doc_id = active_id;
+                self.panes[0].md_mode_override = Some(MarkdownViewMode::RawSource);
+                self.panes[1].doc_id = active_id;
+                self.panes[1].md_mode_override = Some(MarkdownViewMode::LiveBlock);
+            }
+        } else if self.auto_md_split_active {
+            self.auto_md_split_active = false;
+            if !self.panes.is_empty() {
+                self.panes.truncate(1);
+                self.panes[0].md_mode_override = None;
+                self.active_pane = 0;
+            }
+        } else {
+            for p in &mut self.panes {
+                p.md_mode_override = None;
+            }
+        }
+    }
+
+    /// Effective Markdown view mode for `pane_idx`.
+    pub fn pane_markdown_mode(&self, pane_idx: usize) -> MarkdownViewMode {
+        let Some(pane) = self.panes.get(pane_idx) else {
+            return MarkdownViewMode::RawSource;
+        };
+        if let Some(ov) = pane.md_mode_override {
+            return ov;
+        }
+        match self.doc(pane.doc_id) {
+            Some(d) if d.is_markdown() => match d.md_view_mode {
+                MarkdownViewMode::SplitSync => MarkdownViewMode::LiveBlock,
+                other => other,
+            },
+            _ => MarkdownViewMode::RawSource,
+        }
+    }
+
+    #[inline]
+    pub fn active_doc_id(&self) -> DocId {
+        self.panes
+            .get(self.active_pane.min(self.panes.len().saturating_sub(1)))
+            .map(|p| p.doc_id)
+            .or_else(|| self.tabs.first().copied())
+            .unwrap_or(DocId(0))
+    }
+
+    #[inline]
+    pub fn doc(&self, id: DocId) -> Option<&Document> {
+        self.documents.iter().find(|d| d.id == id)
+    }
+
+    #[inline]
+    pub fn doc_mut(&mut self, id: DocId) -> Option<&mut Document> {
+        self.documents.iter_mut().find(|d| d.id == id)
+    }
+
+    #[inline]
+    pub fn active_doc(&self) -> Option<&Document> {
+        self.doc(self.active_doc_id())
+    }
+
+    #[inline]
+    pub fn active_doc_mut(&mut self) -> Option<&mut Document> {
+        self.doc_mut(self.active_doc_id())
+    }
+
+    #[inline]
+    pub fn documents(&self) -> &[Document] {
+        &self.documents
+    }
+
+    /// Updates `/` Slash Command Menu state after typing/deleting in Markdown Live Mode.
+    pub fn refresh_slash_menu_trigger(&mut self) {
+        let pane_idx = self.active_pane.min(self.panes.len().saturating_sub(1));
+        if self.pane_markdown_mode(pane_idx) != MarkdownViewMode::LiveBlock {
+            self.slash_menu = None;
+            return;
+        }
+        let Some(doc) = self.active_doc() else {
+            self.slash_menu = None;
+            return;
+        };
+        if !doc.is_markdown() || doc.selections.len() != 1 {
+            self.slash_menu = None;
+            return;
+        }
+        let snap = doc.snapshot();
+        if !doc.primary().is_empty(&snap) {
+            self.slash_menu = None;
+            return;
+        }
+
+        let head = doc.primary_head_offset();
+        let pt = snap.offset_to_point(head);
+        let lr = snap.line_range(pt.row);
+        let prefix = snap.slice_to_string(lr.start..head.min(lr.end));
+        let trimmed = prefix.trim_start_matches([' ', '\t']);
+
+        if let Some(query) = trimmed.strip_prefix('/')
+            && !query.contains(char::is_whitespace)
+            && query.len() <= 24
+        {
+            let ws_len = prefix.len() - trimmed.len();
+            let slash_off = lr.start + ws_len;
+            let matches = filter_slash_commands(query);
+            if !matches.is_empty() {
+                let prev_sel = self
+                    .slash_menu
+                    .as_ref()
+                    .filter(|s| s.slash_byte_offset == slash_off)
+                    .map_or(0, |s| s.selected);
+                self.slash_menu = Some(SlashMenuState {
+                    slash_byte_offset: slash_off,
+                    query: query.to_string(),
+                    selected: prev_sel.min(matches.len() - 1),
+                });
+                return;
+            }
+        }
+        self.slash_menu = None;
+    }
+
+    pub fn current_slash_candidates(&self) -> Vec<&'static SlashCommand> {
+        match &self.slash_menu {
+            Some(state) => filter_slash_commands(&state.query),
+            None => Vec::new(),
+        }
+    }
+
+    // ========================================================================
+    // Folder Explorer Modal Triggers & Execution
+    // ========================================================================
+
+    pub fn prompt_new_file(&mut self) {
+        if let Some(base_dir) = self.file_tree.active_target_dir() {
+            self.prompt_new_file_in(base_dir);
+        } else {
+            self.status_notice = Some("请先打开或添加一个项目目录".into());
+        }
+    }
+
+    pub fn prompt_new_file_in(&mut self, base_dir: PathBuf) {
+        self.sidebar_visible = true;
+        self.docks.active_left_panel = "onetext.explorer".into();
+        self.file_tree.selected_path = Some(base_dir.clone());
+        self.modal = WorkspaceModal::NewFile {
+            base_dir,
+            input: String::new(),
+        };
+    }
+
+    pub fn prompt_new_folder(&mut self) {
+        if let Some(base_dir) = self.file_tree.active_target_dir() {
+            self.prompt_new_folder_in(base_dir);
+        } else {
+            self.status_notice = Some("请先打开或添加一个项目目录".into());
+        }
+    }
+
+    pub fn prompt_new_folder_in(&mut self, base_dir: PathBuf) {
+        self.sidebar_visible = true;
+        self.docks.active_left_panel = "onetext.explorer".into();
+        self.file_tree.selected_path = Some(base_dir.clone());
+        self.modal = WorkspaceModal::NewFolder {
+            base_dir,
+            input: String::new(),
+        };
+    }
+
+    pub fn prompt_rename_selected(&mut self) {
+        if let Some(target) = self.file_tree.selected_path.clone() {
+            self.prompt_rename_path(target);
+        }
+    }
+
+    pub fn prompt_rename_path(&mut self, target: PathBuf) {
+        self.file_tree.selected_path = Some(target.clone());
+        if self.file_tree.is_mounted_project_root(&target) {
+            self.status_notice = Some("提示：不能直接重命名项目根目录".into());
+            return;
+        }
+        let initial = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        self.modal = WorkspaceModal::RenameEntry {
+            target,
+            input: initial,
+        };
+    }
+
+    pub fn prompt_delete_selected(&mut self) {
+        if let Some(target) = self.file_tree.selected_path.clone() {
+            self.prompt_delete_path(target);
+        }
+    }
+
+    pub fn prompt_delete_path(&mut self, target: PathBuf) {
+        self.file_tree.selected_path = Some(target.clone());
+        if self.file_tree.is_mounted_project_root(&target) {
+            self.status_notice =
+                Some("提示：使用右键「从工作台移除项目」或点击右侧 × 可卸载项目（不删磁盘文件）".into());
+            return;
+        }
+        self.modal = WorkspaceModal::ConfirmDelete { target };
+    }
+
+    pub fn open_file_in_split(&mut self, path: PathBuf) -> Result<DocId, String> {
+        if self.panes.len() == 1 {
+            self.toggle_split_pane();
+        } else {
+            self.active_pane = (self.active_pane + 1) % self.panes.len();
+        }
+        self.open_or_focus_file(path)
+    }
+
+    pub fn prompt_project_manager(&mut self) {
+        self.modal = WorkspaceModal::ProjectManager { selected: 0 };
+    }
+
+    /// Ordered `(project_path, is_currently_mounted)` rows shown in [`WorkspaceModal::ProjectManager`].
+    pub fn project_manager_items(&self) -> Vec<(PathBuf, bool)> {
+        let mut items: Vec<(PathBuf, bool)> = self
+            .file_tree
+            .projects()
+            .iter()
+            .map(|p| (p.path.clone(), true))
+            .collect();
+        for rp in self.file_tree.recent_projects() {
+            if !self.file_tree.is_mounted_project_root(rp) {
+                items.push((rp.clone(), false));
+            }
+        }
+        items
+    }
+
+    pub fn prompt_open_folder(&mut self) {
+        let dir = self
+            .file_tree
+            .root()
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let subdirs = FileTree::list_subdirs(&dir);
+        self.modal = WorkspaceModal::OpenFolder {
+            current_dir: dir,
+            subdirs,
+            selected: 0,
+        };
+    }
+
+    pub fn browse_open_folder_into(&mut self, next_dir: PathBuf) {
+        if next_dir.is_dir() {
+            let canonical = fs::canonicalize(&next_dir).unwrap_or(next_dir);
+            let subdirs = FileTree::list_subdirs(&canonical);
+            self.modal = WorkspaceModal::OpenFolder {
+                current_dir: canonical,
+                subdirs,
+                selected: 0,
+            };
+        }
+    }
+
+    /// Commits the active [`WorkspaceModal`] on `Enter`.
+    pub fn submit_active_modal(&mut self) {
+        let modal = std::mem::take(&mut self.modal);
+        match modal {
+            WorkspaceModal::None => {}
+            WorkspaceModal::FuzzyFinder { query, selected } => {
+                let project_count = self.file_tree.projects().len();
+                let files = self.file_tree.multi_project_files().to_vec();
+                let matches = fuzzy_match_multi_projects(project_count, &files, &query, 12);
+                if let Some(chosen) = matches.get(selected.min(matches.len().saturating_sub(1))) {
+                    let _ = self.open_or_focus_file(chosen.path.clone());
+                }
+            }
+            WorkspaceModal::InFileSearch { query } => {
+                if !query.is_empty() {
+                    self.find_next_in_active_doc(&query, true);
+                    self.modal = WorkspaceModal::InFileSearch { query };
+                }
+            }
+            WorkspaceModal::NewFile { base_dir, input } => {
+                match self.file_tree.create_file(&base_dir, &input) {
+                    Ok(created) => {
+                        let _ = self.open_or_focus_file(created);
+                        self.status_notice = Some("已创建文件".into());
+                        self.persist_now();
+                    }
+                    Err(e) => {
+                        self.status_notice = Some(format!("新建文件失败: {e}"));
+                    }
+                }
+            }
+            WorkspaceModal::NewFolder { base_dir, input } => {
+                match self.file_tree.create_folder(&base_dir, &input) {
+                    Ok(_) => {
+                        self.status_notice = Some("已创建文件夹".into());
+                        self.persist_now();
+                    }
+                    Err(e) => {
+                        self.status_notice = Some(format!("新建文件夹失败: {e}"));
+                    }
+                }
+            }
+            WorkspaceModal::RenameEntry { target, input } => {
+                match self.file_tree.rename_entry(&target, &input) {
+                    Ok(new_path) => {
+                        // Update any open tab paths matching `target` or inside `target`
+                        for doc in &mut self.documents {
+                            if let Some(ref p) = doc.file_path
+                                && let Ok(rel) = p.strip_prefix(&target)
+                            {
+                                let updated = if rel.as_os_str().is_empty() {
+                                    new_path.clone()
+                                } else {
+                                    new_path.join(rel)
+                                };
+                                doc.title = updated
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("document")
+                                    .to_string();
+                                doc.file_path = Some(updated);
+                            }
+                        }
+                        self.status_notice = Some("重命名完成".into());
+                        self.persist_now();
+                    }
+                    Err(e) => {
+                        self.status_notice = Some(format!("重命名失败: {e}"));
+                    }
+                }
+            }
+            WorkspaceModal::ConfirmDelete { target } => {
+                match self.file_tree.delete_entry(&target) {
+                    Ok(()) => {
+                        let removed_ids: Vec<DocId> = self
+                            .documents
+                            .iter()
+                            .filter(|d| {
+                                d.file_path
+                                    .as_ref()
+                                    .is_some_and(|p| p.starts_with(&target))
+                            })
+                            .map(|d| d.id)
+                            .collect();
+                        for id in removed_ids {
+                            self.close_tab(id);
+                        }
+                        self.status_notice = Some("已删除".into());
+                        self.persist_now();
+                    }
+                    Err(e) => {
+                        self.status_notice = Some(format!("删除失败: {e}"));
+                    }
+                }
+            }
+            WorkspaceModal::OpenFolder { current_dir, .. } => {
+                if current_dir.is_dir() {
+                    let _ = self.add_project_dir(current_dir);
+                } else {
+                    self.status_notice = Some("目录不存在".into());
+                }
+            }
+            WorkspaceModal::ProjectManager { selected } => {
+                let items = self.project_manager_items();
+                if let Some((path, is_mounted)) =
+                    items.get(selected.min(items.len().saturating_sub(1)))
+                {
+                    if *is_mounted {
+                        self.file_tree.selected_path = Some(path.clone());
+                        self.sidebar_visible = true;
+                        self.docks.active_left_panel = "onetext.explorer".into();
+                        self.persist_now();
+                    } else {
+                        let _ = self.add_project_dir(path.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn find_next_in_active_doc(&mut self, query: &str, forward: bool) {
+        if query.is_empty() {
+            return;
+        }
+        let Some(doc) = self.active_doc_mut() else {
+            return;
+        };
+        let snap = doc.snapshot();
+        let cur_range = doc.primary().byte_range(&snap);
+        if forward {
+            let start = cur_range.end.min(snap.len());
+            if let Some(hit) = snap.find_next(query, start, true) {
+                doc.set_single_selection(hit.start, hit.end);
+            }
+        } else {
+            let all = snap.find_all_in_range(query, 0..snap.len(), 4096);
+            if let Some(hit) = all
+                .iter()
+                .rev()
+                .find(|r| r.end <= cur_range.start)
+                .or_else(|| all.last())
+            {
+                doc.set_single_selection(hit.start, hit.end);
+            }
+        }
+    }
+
+    // ========================================================================
+    // Multi-Project & Hot-Exit Session Persistence (Atomic Disk Cache)
+    // ========================================================================
+
+    pub fn save_state(&self, config_dir: &Path) {
+        let _ = fs::create_dir_all(config_dir);
+        let active_id = self.active_doc_id();
+        let active_tab_idx = self.tabs.iter().position(|&t| t == active_id).unwrap_or(0);
+
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        for &tab_id in &self.tabs {
+            let Some(doc) = self.doc(tab_id) else {
+                continue;
+            };
+            // Skip unmodified welcome tab so clean launches always show fresh welcome or real tabs
+            if doc.file_path.is_none() && !doc.dirty && doc.title == "WELCOME.md" {
+                continue;
+            }
+            let unsaved_content = if doc.dirty && doc.buffer.len() <= 8 * 1024 * 1024 {
+                Some(doc.buffer.to_string())
+            } else {
+                None
+            };
+            tabs.push(HotExitTab {
+                file_path: doc.file_path.clone(),
+                title: doc.title.clone(),
+                dirty: doc.dirty,
+                unsaved_content,
+                cursor_offset: doc.primary_head_offset(),
+            });
+        }
+
+        let state = WorkspacePersistedState {
+            version: 2,
+            projects: self
+                .file_tree
+                .projects()
+                .iter()
+                .map(|p| p.path.clone())
+                .collect(),
+            recent_projects: self.file_tree.recent_projects().to_vec(),
+            expanded_dirs: self.file_tree.expanded_dirs_list(),
+            selected_path: self.file_tree.selected_path.clone(),
+            sidebar_visible: self.sidebar_visible,
+            docks: self.docks.clone(),
+            active_tab_idx,
+            tabs,
+        };
+
+        if let Ok(json) = serde_json::to_vec_pretty(&state) {
+            let dst = config_dir.join("workspace_state_v2.json");
+            let tmp = config_dir.join("workspace_state_v2.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn save_hot_exit(&self, config_dir: &Path) {
+        self.save_state(config_dir);
+    }
+
+    fn try_restore_state(&mut self, config_dir: &Path) -> bool {
+        let v2_path = config_dir.join("workspace_state_v2.json");
+        if let Ok(bytes) = fs::read(&v2_path)
+            && let Ok(state) = serde_json::from_slice::<WorkspacePersistedState>(&bytes)
+        {
+            let _ = state.version;
+            self.sidebar_visible = state.sidebar_visible;
+            self.docks = state.docks;
+            self.file_tree.restore_cached_state(
+                state.projects,
+                state.recent_projects,
+                state.expanded_dirs,
+                state.selected_path,
+            );
+            self.restore_saved_tabs(state.tabs, state.active_tab_idx);
+            return true;
+        }
+
+        // Legacy v1 migration fallback
+        let v1_path = config_dir.join("hot_exit_v1.json");
+        if let Ok(bytes) = fs::read(&v1_path)
+            && let Ok(legacy) = serde_json::from_slice::<LegacyHotExitSession>(&bytes)
+        {
+            self.sidebar_visible = legacy.sidebar_visible;
+            let projects: Vec<PathBuf> = legacy.workspace_root.into_iter().collect();
+            self.file_tree
+                .restore_cached_state(projects.clone(), projects, Vec::new(), None);
+            self.restore_saved_tabs(legacy.tabs, legacy.active_tab_idx);
+            return true;
+        }
+
+        false
+    }
+
+    fn restore_saved_tabs(&mut self, saved_tabs: Vec<HotExitTab>, active_tab_idx: usize) {
+        for saved in saved_tabs {
+            let id = self.alloc_doc_id();
+            let mut doc = if let Some(unsaved) = saved.unsaved_content {
+                let lang = saved
+                    .file_path
+                    .as_deref()
+                    .map_or(LanguageId::Markdown, LanguageId::from_path);
+                let mut d = Document::new_untitled(id, &saved.title, &unsaved, lang);
+                d.file_path = saved.file_path;
+                d.dirty = saved.dirty;
+                d
+            } else if let Some(fp) = saved.file_path {
+                if !fp.exists() {
+                    continue;
+                }
+                match Document::open_file(id, fp) {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                }
+            } else {
+                continue;
+            };
+            doc.set_single_cursor(saved.cursor_offset.min(doc.buffer.len()));
+            self.register_and_focus_doc(doc);
+        }
+
+        if !self.tabs.is_empty() {
+            let focus_id = self.tabs[active_tab_idx.min(self.tabs.len() - 1)];
+            self.focus_doc(focus_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_x_unselected_line_cut_and_select_all_delete_undo() {
+        let mut cb = ClipboardHub::new();
+        let mut doc = Document::new_untitled(
+            DocId(1),
+            "test.rs",
+            "line one\nline two\nline three",
+            LanguageId::Rust,
+        );
+
+        // Place cursor on `line two` without selection -> `Ctrl + X` cuts entire `line two\n`!
+        doc.set_single_cursor(10);
+        doc.cut_to_clipboard(&mut cb);
+        assert_eq!(doc.buffer.to_string(), "line one\nline three");
+        assert_eq!(cb.get_text().0, "line two\n");
+
+        // Paste line-wise -> inserts cleanly above `line three`
+        doc.paste_from_clipboard(&mut cb);
+        assert_eq!(doc.buffer.to_string(), "line one\nline two\nline three");
+
+        // Select All + Cut (`Ctrl+A` -> `Ctrl+X`) + `O(1)` Undo (`Ctrl+Z`) + Redo (`Ctrl+Y`)
+        doc.select_all();
+        doc.cut_to_clipboard(&mut cb);
+        assert_eq!(doc.buffer.to_string(), "");
+        assert!(doc.undo());
+        assert_eq!(doc.buffer.to_string(), "line one\nline two\nline three");
+        assert!(doc.redo());
+        assert_eq!(doc.buffer.to_string(), "");
+    }
+
+    #[test]
+    fn multi_cursor_ctrl_d_batch_edit_and_undo() {
+        let mut doc = Document::new_untitled(
+            DocId(1),
+            "multi.rs",
+            "let foo = 1;\nlet bar = foo + foo;\n",
+            LanguageId::Rust,
+        );
+        doc.set_single_cursor(5); // inside first `foo`
+        doc.select_word_or_next_occurrence(); // selects first `foo`
+        doc.select_word_or_next_occurrence(); // adds 2nd `foo`
+        doc.select_word_or_next_occurrence(); // adds 3rd `foo`
+        assert_eq!(doc.selections.len(), 3);
+
+        doc.insert_text("count");
+        assert_eq!(
+            doc.buffer.to_string(),
+            "let count = 1;\nlet bar = count + count;\n"
+        );
+
+        // Single Ctrl+Z restores all 3 original `foo` occurrences!
+        assert!(doc.undo());
+        assert_eq!(
+            doc.buffer.to_string(),
+            "let foo = 1;\nlet bar = foo + foo;\n"
+        );
+    }
+
+    #[test]
+    fn folder_explorer_crud_and_fuzzy_finder() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "onetext_ws_tree_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        fs::create_dir_all(&tmp_root).unwrap();
+
+        let mut tree = FileTree::new(Some(tmp_root.clone()));
+        let dir_a = tree.create_folder(&tmp_root, "src").unwrap();
+        let file_a = tree.create_file(&dir_a, "engine.rs").unwrap();
+        let _file_b = tree.create_file(&tmp_root, "README.md").unwrap();
+
+        assert!(file_a.exists());
+        assert!(tree.entries().iter().any(|e| e.is_project_root && e.depth == 0));
+        assert!(tree.entries().iter().any(|e| e.name == "src" && e.is_dir && e.depth == 1));
+        assert!(tree.entries().iter().any(|e| e.name == "engine.rs" && e.depth == 2));
+
+        // Fuzzy finder locates `engine.rs` by `"eng"`
+        let files = tree.multi_project_files().to_vec();
+        let hits = fuzzy_match_multi_projects(1, &files, "eng", 5);
+        assert_eq!(hits[0].path, file_a);
+
+        // Rename & Delete
+        let renamed = tree.rename_entry(&file_a, "core.rs").unwrap();
+        assert!(renamed.exists() && !file_a.exists());
+        tree.delete_entry(&dir_a).unwrap();
+        assert!(!dir_a.exists());
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn multi_project_mount_detach_and_persistent_cache_across_restarts() {
+        let base = std::env::temp_dir().join(format!(
+            "onetext_multi_proj_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj_alpha = base.join("alpha-service");
+        let proj_beta = base.join("beta-docs");
+        let cfg_dir = base.join("config");
+        fs::create_dir_all(&proj_alpha).unwrap();
+        fs::create_dir_all(&proj_beta).unwrap();
+
+        let alpha_file = fs::canonicalize(&proj_alpha)
+            .unwrap()
+            .join("router.rs");
+        let beta_file = fs::canonicalize(&proj_beta)
+            .unwrap()
+            .join("guide.md");
+        fs::write(&alpha_file, "pub fn route() {}\n").unwrap();
+        fs::write(&beta_file, "# Guide\n").unwrap();
+
+        // Session 1: Mount two projects WITHOUT opening any file tabs (only WELCOME.md open!)
+        {
+            let mut ws = Workspace::bootstrap(Some(&proj_alpha), Some(&cfg_dir));
+            ws.add_project_dir(proj_beta.clone()).unwrap();
+            assert_eq!(ws.file_tree.projects().len(), 2);
+
+            // Cross-project Ctrl+P fuzzy search finds files from BOTH alpha-service and beta-docs!
+            let entries = ws.file_tree.multi_project_files().to_vec();
+            let hit_a = fuzzy_match_multi_projects(2, &entries, "router", 5);
+            let hit_b = fuzzy_match_multi_projects(2, &entries, "guide", 5);
+            assert_eq!(hit_a[0].path, alpha_file);
+            assert!(hit_a[0].display_rel.contains("alpha-service / router.rs"));
+            assert_eq!(hit_b[0].path, beta_file);
+            assert!(hit_b[0].display_rel.contains("beta-docs / guide.md"));
+        }
+
+        // Session 2: Fresh cold-start with NO CLI arguments -> MUST restore BOTH projects from cache!
+        {
+            let mut ws2 = Workspace::bootstrap(None, Some(&cfg_dir));
+            assert_eq!(ws2.file_tree.projects().len(), 2);
+            assert_eq!(ws2.file_tree.projects()[0].name, "alpha-service");
+            assert_eq!(ws2.file_tree.projects()[1].name, "beta-docs");
+
+            // Detach `alpha-service` from active sidebar (without deleting disk files!)
+            let alpha_canon = ws2.file_tree.projects()[0].path.clone();
+            assert!(ws2.remove_project_dir(&alpha_canon));
+            assert!(alpha_file.exists());
+            assert_eq!(ws2.file_tree.projects().len(), 1);
+            assert!(ws2.file_tree.recent_projects().contains(&alpha_canon));
+        }
+
+        // Session 3: Fresh restart -> `beta-docs` stays mounted AND `alpha-service` stays in recent_projects!
+        {
+            let ws3 = Workspace::bootstrap(None, Some(&cfg_dir));
+            assert_eq!(ws3.file_tree.projects().len(), 1);
+            assert_eq!(ws3.file_tree.projects()[0].name, "beta-docs");
+            assert_eq!(ws3.file_tree.recent_projects().len(), 2);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn markdown_checkbox_slash_table_and_block_drag() {
+        let mut doc = Document::new_untitled(
+            DocId(1),
+            "notes.md",
+            "# Title\n- [ ] Task A\n| Col1 | Col2 |\n| --- | --- |\n| a | b |\n",
+            LanguageId::Markdown,
+        );
+
+        // Toggle checkbox on row 1
+        assert!(doc.toggle_markdown_checkbox(1));
+        assert!(doc.buffer.to_string().contains("- [x] Task A"));
+
+        // Table Tab navigation & auto-append row at table end
+        let cell_b_pos = doc.buffer.to_string().find("| b |").unwrap() + 2;
+        doc.set_single_cursor(cell_b_pos);
+        assert!(doc.navigate_markdown_table_cell(true)); // last cell + Tab -> adds new row!
+        assert_eq!(doc.buffer.line_count(), 7);
+    }
+
+    #[test]
+    fn welcome_doc_full_navigation_delete_and_word_walk_never_panics() {
+        let mut ws = Workspace::bootstrap(None, None);
+        // Walk forward character-by-character and word-by-word across the entire mixed CJK/ASCII WELCOME.md
+        if let Some(doc) = ws.active_doc_mut() {
+            doc.set_single_cursor(0);
+            for _ in 0..800 {
+                doc.move_cursors_horizontal(true, false, false);
+            }
+            for _ in 0..200 {
+                doc.move_cursors_horizontal(false, true, true);
+            }
+            doc.set_single_cursor(0);
+            for _ in 0..60 {
+                doc.delete_forward(false);
+            }
+            doc.delete_forward(true);
+            doc.backspace(true);
+            assert!(doc.undo());
+        }
+    }
+
+    #[test]
+    fn image_preview_and_binary_file_guard_protection() {
+        let tmp = std::env::temp_dir().join(format!(
+            "onetext_file_inspect_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let png_path = tmp.join("diagram.png");
+        let elf_path = tmp.join("server_bin");
+        let rlib_path = tmp.join("libcore.rlib");
+        let rust_path = tmp.join("lib.rs");
+
+        fs::write(&png_path, b"\x89PNG\r\n\x1a\nfake_png_header").unwrap();
+        fs::write(&elf_path, b"\x7FELF\x02\x01\x01\x00binary_payload\x00").unwrap();
+        fs::write(&rlib_path, b"!<arch>\n\x00\x01\x02").unwrap();
+        fs::write(&rust_path, "pub fn hello() -> &'static str { \"ok\" }\n").unwrap();
+
+        assert_eq!(classify_file_icon(&png_path), FileIconKind::Image);
+        assert_eq!(classify_file_icon(&rlib_path), FileIconKind::Binary);
+        assert_eq!(classify_file_icon(&rust_path), FileIconKind::Rust);
+
+        // 1. PNG opens as ImagePreview without dumping binary into Rope
+        let img_doc = Document::open_file(DocId(1), png_path).unwrap();
+        assert!(!img_doc.is_text_editable());
+        assert!(matches!(
+            img_doc.view_kind,
+            DocumentViewKind::ImagePreview { format_label: "PNG 图像", .. }
+        ));
+        assert_eq!(img_doc.buffer.len(), 0);
+
+        // 2. Extensionless ELF binary is caught by 8 KiB magic/NUL sniff -> UnsupportedFile notice!
+        let elf_doc = Document::open_file(DocId(2), elf_path).unwrap();
+        assert!(!elf_doc.is_text_editable());
+        assert!(matches!(
+            elf_doc.view_kind,
+            DocumentViewKind::UnsupportedFile { .. }
+        ));
+        assert_eq!(elf_doc.buffer.len(), 0);
+
+        // 3. `.rlib` compiled binary is blocked immediately in O(1) -> UnsupportedFile notice!
+        let rlib_doc = Document::open_file(DocId(3), rlib_path).unwrap();
+        assert!(matches!(
+            rlib_doc.view_kind,
+            DocumentViewKind::UnsupportedFile { .. }
+        ));
+
+        // 4. Normal `.rs` source file opens as editable Rust TextEditor!
+        let rs_doc = Document::open_file(DocId(4), rust_path).unwrap();
+        assert!(rs_doc.is_text_editable());
+        assert_eq!(rs_doc.syntax.language(), LanguageId::Rust);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn external_plugin_manifest_discovery_and_multi_dock_slots() {
+        let tmp = std::env::temp_dir().join(format!(
+            "onetext_plugin_dock_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let plugin_dir = tmp.join("plugins").join("community.maven-helper");
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        let manifest = r#"
+[plugin]
+id = "community.maven-helper"
+name = "Maven Build Helper"
+version = "0.1.0"
+description = "Maven POM lifecycle & dependency inspector"
+runtime = "wasm-wasi"
+
+[[contributes.views]]
+id = "maven.lifecycle"
+title = "Maven 生命周期"
+slot = "left"
+icon = "layers"
+description = "Maven Goals & Dependencies"
+
+[[contributes.views]]
+id = "maven.console"
+title = "Maven 构建日志"
+slot = "bottom"
+icon = "terminal"
+"#;
+        fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
+
+        // Session 1: Discover external plugin, switch left Activity Bar to `maven.lifecycle`,
+        // open bottom dock on `maven.console`, and open right dock on `onetext.browser`.
+        {
+            let mut ws = Workspace::bootstrap(None, Some(&tmp));
+            assert!(
+                ws.extensions
+                    .plugins()
+                    .iter()
+                    .any(|p| p.id == "community.maven-helper" && !p.builtin)
+            );
+            let left_panels = ws.extensions.panels_for_slot(DockSlot::LeftPrimary);
+            assert!(left_panels.iter().any(|p| p.id == "maven.lifecycle"));
+            // External left panel is inserted BEFORE `onetext.extensions` so Extensions stays at bottom!
+            assert_eq!(left_panels.last().unwrap().id, "onetext.extensions");
+
+            let bottom_panels = ws.extensions.panels_for_slot(DockSlot::BottomPanel);
+            assert!(bottom_panels.iter().any(|p| p.id == "maven.console"));
+
+            ws.select_left_activity("maven.lifecycle");
+            assert!(ws.sidebar_visible);
+            assert_eq!(ws.docks.active_left_panel, "maven.lifecycle");
+
+            ws.select_bottom_panel("maven.console");
+            assert!(ws.docks.bottom_visible);
+            assert_eq!(ws.docks.active_bottom_panel, "maven.console");
+
+            ws.toggle_right_dock();
+            assert!(ws.docks.right_visible);
+        }
+
+        // Session 2: Restart workspace -> 4-zone dock selections & plugin discovery persist!
+        {
+            let mut ws2 = Workspace::bootstrap(None, Some(&tmp));
+            assert_eq!(ws2.docks.active_left_panel, "maven.lifecycle");
+            assert!(ws2.docks.bottom_visible);
+            assert_eq!(ws2.docks.active_bottom_panel, "maven.console");
+            assert!(ws2.docks.right_visible);
+
+            // Clicking active left activity icon collapses the left dock; clicking again re-expands it!
+            ws2.select_left_activity("maven.lifecycle");
+            assert!(!ws2.sidebar_visible);
+            ws2.select_left_activity("maven.lifecycle");
+            assert!(ws2.sidebar_visible);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

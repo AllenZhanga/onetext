@@ -1,0 +1,115 @@
+name: Release Cross-Platform Packages (Linux / macOS / Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package-linux:
+    name: Linux (x86_64 .run & .tar.gz)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux X11/Wayland build headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev
+      - name: Build & Package Linux Installer
+        run: |
+          chmod +x scripts/package-linux.sh
+          ./scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OneText-Linux-x86_64
+          path: |
+            dist/OneText-*-linux-*.run
+            dist/onetext-*-linux-*.tar.gz
+
+  package-macos:
+    name: macOS (Universal Apple Silicon + Intel .dmg & .zip)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Universal OneText.app & .dmg
+        run: |
+          chmod +x scripts/package-macos.sh
+          ./scripts/package-macos.sh --universal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OneText-macOS-Universal
+          path: |
+            dist/OneText-*-macos-universal.dmg
+            dist/OneText-*-macos-universal.zip
+
+  package-windows:
+    name: Windows (x86_64 .zip & Installer)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build & Package Windows x64
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - name: Build Windows Setup.exe (Inno Setup)
+        shell: pwsh
+        run: |
+          $iss = @"
+          [Setup]
+          AppName=OneText
+          AppVersion=0.2.0
+          DefaultDirName={autopf}\OneText
+          DefaultGroupName=OneText
+          OutputDir=dist
+          OutputBaseFilename=OneText-0.2.0-windows-x86_64-setup
+          SetupIconFile=assets\icons\onetext.ico
+          Compression=lzma2
+          SolidCompression=yes
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          PrivilegesRequiredOverridesAllowed=dialog
+
+          [Files]
+          Source: "target\release\onetext.exe"; DestDir: "{app}"; Flags: ignoreversion
+          Source: "assets\icons\onetext.ico"; DestDir: "{app}"; Flags: ignoreversion
+
+          [Icons]
+          Name: "{group}\OneText"; Filename: "{app}\onetext.exe"; IconFilename: "{app}\onetext.ico"
+          Name: "{autodesktop}\OneText"; Filename: "{app}\onetext.exe"; IconFilename: "{app}\onetext.ico"
+
+          [Run]
+          Filename: "{app}\onetext.exe"; Description: "Launch OneText"; Flags: nowait postinstall skipifsilent
+          "@
+          Set-Content -Path packaging\windows\onetext.iss -Value $iss -Encoding UTF8
+          iscc packaging\windows\onetext.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OneText-Windows-x86_64
+          path: |
+            dist/OneText-*-windows-x86_64-setup.exe
+            dist/OneText-*-windows-x86_64.zip
+
+  publish-github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package-linux, package-macos, package-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
