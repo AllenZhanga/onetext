@@ -707,6 +707,39 @@ pub fn render_active_modal(
         return;
     }
 
+    // M3 Real-Time Collaboration Modal (`WorkspaceModal::Collab`)
+    if let WorkspaceModal::Collab {
+        tab,
+        focused_field,
+        ref join_url,
+        ref passcode_input,
+        ref relay_url_input,
+        ref display_name_input,
+        ref feedback,
+    } = ws.modal
+    {
+        crate::collab_modal::render_collab_modal(
+            ws,
+            tab,
+            focused_field,
+            join_url,
+            passcode_input,
+            relay_url_input,
+            display_name_input,
+            feedback.as_deref(),
+            theme,
+            shaper,
+            ui_style,
+            ui_bold,
+            vw,
+            vh,
+            hud,
+            overlay,
+            hit_regions,
+        );
+        return;
+    }
+
     // Single-line Folder CRUD & SaveAs Input / Confirmation Modals (Mouse Buttons + Enter/Esc)
     let is_save_as = matches!(ws.modal, WorkspaceModal::SaveAs { .. });
     let (icon, title, body, show_caret, confirm_label, is_danger) = match &ws.modal {

@@ -4,6 +4,7 @@
 )]
 
 mod chrome;
+mod collab_modal;
 mod docks;
 mod icons;
 mod markdown_render;
@@ -63,6 +64,7 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(360);
 
 struct CliOptions {
     target_path: Option<PathBuf>,
+    collab_url: Option<String>,
     bench_startup: bool,
     bench_gpu: bool,
     install_desktop: bool,
@@ -71,6 +73,7 @@ struct CliOptions {
 impl CliOptions {
     fn parse() -> Self {
         let mut target_path = None;
+        let mut collab_url = None;
         let mut bench_startup = false;
         let mut bench_gpu = false;
         let mut install_desktop = false;
@@ -83,13 +86,18 @@ impl CliOptions {
                 "--help" | "-h" => {
                     println!(
                         "OneText (onetext) v0.2 — Rust + wgpu Code & Feishu-Grade Markdown Editor\n\
-                         Usage: onetext [OPTIONS] [FILE_OR_PROJECT_FOLDER]\n\n\
+                         Usage: onetext [OPTIONS] [FILE_OR_PROJECT_FOLDER | onetext://ROOM_LINK]\n\n\
                          Options:\n  \
                            --install-desktop Install OneText app icon & desktop launcher (Linux / SpinelOS / macOS / Windows)\n  \
                            --bench-startup   Open native window, present First Frame, report TTFF & memory, and exit\n  \
                            --bench-gpu       Run 1920x1080 120Hz scrolling, typing, Ctrl+X & mode-switch GPU benchmark"
                     );
                     std::process::exit(0);
+                }
+                _ if (arg.starts_with("onetext://") || arg.starts_with("ws://") || arg.starts_with("wss://"))
+                    && collab_url.is_none() =>
+                {
+                    collab_url = Some(arg);
                 }
                 _ if !arg.starts_with('-') && target_path.is_none() => {
                     target_path = Some(PathBuf::from(arg));
@@ -100,6 +108,7 @@ impl CliOptions {
 
         Self {
             target_path,
+            collab_url,
             bench_startup,
             bench_gpu,
             install_desktop,
@@ -129,6 +138,7 @@ struct OneTextApp {
     bench_startup: bool,
     cache_dir: PathBuf,
     event_proxy: EventLoopProxy<AppUserEvent>,
+    initial_collab_url: Option<String>,
     boot_payload: ParallelBootPayload,
 
     // `renderer` MUST precede `window` so `wgpu::Surface` drops before the native Wayland/X11 window!
@@ -197,6 +207,7 @@ impl OneTextApp {
             bench_startup: opts.bench_startup,
             cache_dir,
             event_proxy,
+            initial_collab_url: opts.collab_url.clone(),
             boot_payload: ParallelBootPayload {
                 gpu_prewarm_task,
                 content_task,
@@ -264,10 +275,26 @@ impl OneTextApp {
             return;
         };
 
-        // Non-blocking checks for external file tree, background terminal, or async workspace search updates
+        // Non-blocking checks for external file tree, background terminal, async search, or CRDT collab updates
         let _ = ws.file_tree.poll_fs_changes();
         let _ = ws.terminal.poll_output();
         let _ = ws.project_search.poll_results();
+        let (_, follow_row) = ws.poll_collab();
+        if let Some(target_row) = follow_row
+            && let Some(pane) = ws.panes.get_mut(ws.active_pane)
+        {
+            let target_y = pane.display_map.row_metrics(target_row).top_y_px;
+            pane.scroll_y_px = target_y.max(0.0);
+        }
+        // Broadcast local cursor/selection/scroll presence (~30Hz throttled) when collaborating
+        let top_row = ws
+            .panes
+            .get(ws.active_pane)
+            .map(|p| p.display_map.row_at_pixel_y(p.scroll_y_px).0)
+            .unwrap_or(0);
+        if let Some(doc) = ws.active_doc_mut() {
+            doc.broadcast_local_presence(top_row);
+        }
 
         let frame_t0 = Instant::now();
         let (vw, vh) = renderer.viewport_size();
@@ -975,7 +1002,250 @@ impl OneTextApp {
                 self.update_window_title();
             }
             UiAction::CloseModal => {
+                ws.close_collab_modal_if_open();
                 ws.modal = WorkspaceModal::None;
+            }
+            UiAction::ConsumeModalClick => {}
+
+            // M3 Real-Time Collaboration Actions
+            UiAction::OpenCollabModal => {
+                let tab = onetext_workspace::CollabModalTab::Share;
+                ws.open_collab_modal(tab);
+            }
+            UiAction::SwitchCollabTab(new_tab) => {
+                if let WorkspaceModal::Collab {
+                    ref mut tab,
+                    ref mut focused_field,
+                    ref mut feedback,
+                    ..
+                } = ws.modal
+                {
+                    *tab = new_tab;
+                    *feedback = None;
+                    *focused_field = match new_tab {
+                        onetext_workspace::CollabModalTab::Share => {
+                            onetext_workspace::CollabModalField::DisplayName
+                        }
+                        onetext_workspace::CollabModalTab::Join => {
+                            onetext_workspace::CollabModalField::JoinUrl
+                        }
+                    };
+                }
+            }
+            UiAction::FocusCollabField(field) => {
+                if let WorkspaceModal::Collab {
+                    ref mut focused_field,
+                    ..
+                } = ws.modal
+                {
+                    *focused_field = field;
+                }
+            }
+            UiAction::ToggleCollabLanDiscoverable => {
+                ws.collab.config.lan_discoverable = !ws.collab.config.lan_discoverable;
+                ws.collab.save_config();
+            }
+            UiAction::ToggleCollabRequireApproval => {
+                ws.collab.config.require_approval = !ws.collab.config.require_approval;
+                ws.collab.save_config();
+            }
+            UiAction::ToggleCollabE2ee => {
+                ws.collab.config.e2ee_enabled = !ws.collab.config.e2ee_enabled;
+                ws.collab.save_config();
+            }
+            UiAction::StartLocalCollabHost => {
+                if let WorkspaceModal::Collab {
+                    ref display_name_input,
+                    ref passcode_input,
+                    ref relay_url_input,
+                    ..
+                } = ws.modal
+                {
+                    ws.collab.config.display_name = if display_name_input.trim().is_empty() {
+                        "OneText 用户".into()
+                    } else {
+                        display_name_input.trim().to_string()
+                    };
+                    ws.collab.config.passcode = passcode_input.trim().to_string();
+                    ws.collab.config.default_relay_url = relay_url_input.trim().to_string();
+                    ws.collab.save_config();
+                }
+                match ws.start_local_collab_host() {
+                    Ok(_) => {
+                        if let WorkspaceModal::Collab { ref mut feedback, .. } = ws.modal {
+                            *feedback = None;
+                        }
+                    }
+                    Err(e) => {
+                        if let WorkspaceModal::Collab { ref mut feedback, .. } = ws.modal {
+                            *feedback = Some(e);
+                        }
+                    }
+                }
+            }
+            UiAction::StartRelayCollabHost => {
+                let relay_url = if let WorkspaceModal::Collab {
+                    ref display_name_input,
+                    ref passcode_input,
+                    ref relay_url_input,
+                    ..
+                } = ws.modal
+                {
+                    ws.collab.config.display_name = if display_name_input.trim().is_empty() {
+                        "OneText 用户".into()
+                    } else {
+                        display_name_input.trim().to_string()
+                    };
+                    ws.collab.config.passcode = passcode_input.trim().to_string();
+                    relay_url_input.clone()
+                } else {
+                    ws.collab.config.default_relay_url.clone()
+                };
+                match ws.start_relay_collab_host(&relay_url) {
+                    Ok(_) => {
+                        if let WorkspaceModal::Collab { ref mut feedback, .. } = ws.modal {
+                            *feedback = None;
+                        }
+                    }
+                    Err(e) => {
+                        if let WorkspaceModal::Collab { ref mut feedback, .. } = ws.modal {
+                            *feedback = Some(e);
+                        }
+                    }
+                }
+            }
+            UiAction::JoinCollabByUrl => {
+                let (url, pass, name) = if let WorkspaceModal::Collab {
+                    ref join_url,
+                    ref passcode_input,
+                    ref display_name_input,
+                    ..
+                } = ws.modal
+                {
+                    (
+                        join_url.clone(),
+                        (!passcode_input.trim().is_empty())
+                            .then(|| passcode_input.trim().to_string()),
+                        display_name_input.trim().to_string(),
+                    )
+                } else {
+                    (String::new(), None, String::new())
+                };
+                if !name.is_empty() {
+                    ws.collab.config.display_name = name;
+                    ws.collab.save_config();
+                }
+                match ws.join_collab_url(&url, pass, None) {
+                    Ok(_) => {
+                        ws.close_collab_modal_if_open();
+                        self.update_window_title();
+                    }
+                    Err(e) => {
+                        if let WorkspaceModal::Collab { ref mut feedback, .. } = ws.modal {
+                            *feedback = Some(e);
+                        }
+                    }
+                }
+            }
+            UiAction::JoinCollabLanRoom {
+                addr,
+                room_id,
+                title,
+            } => {
+                let pass = if let WorkspaceModal::Collab {
+                    ref passcode_input,
+                    ref display_name_input,
+                    ..
+                } = ws.modal
+                {
+                    if !display_name_input.trim().is_empty() {
+                        ws.collab.config.display_name = display_name_input.trim().to_string();
+                        ws.collab.save_config();
+                    }
+                    (!passcode_input.trim().is_empty()).then(|| passcode_input.trim().to_string())
+                } else {
+                    None
+                };
+                let url = format!("onetext://{addr}/r/{room_id}?t=lan-knock");
+                match ws.join_collab_url(&url, pass, Some(title)) {
+                    Ok(_) => {
+                        ws.close_collab_modal_if_open();
+                        self.update_window_title();
+                    }
+                    Err(e) => {
+                        if let WorkspaceModal::Collab { ref mut feedback, .. } = ws.modal {
+                            *feedback = Some(e);
+                        }
+                    }
+                }
+            }
+            UiAction::CopyCollabLink { editable } => {
+                let link_opt = ws
+                    .active_doc()
+                    .and_then(|d| d.collab.as_ref())
+                    .and_then(|c| c.share_info.as_ref())
+                    .map(|info| {
+                        if editable {
+                            info.edit_link()
+                        } else {
+                            info.view_link()
+                        }
+                    });
+                if let Some(link) = link_opt {
+                    ws.clipboard.set_text(link, false);
+                    ws.status_notice = Some(if editable {
+                        "已复制「可编辑」协作分享链接".into()
+                    } else {
+                        "已复制「只读」协作分享链接".into()
+                    });
+                }
+            }
+            UiAction::LeaveOrCloseCollab => {
+                ws.leave_active_collab();
+                ws.close_collab_modal_if_open();
+            }
+            UiAction::RotateCollabTokens => {
+                if let Some(doc) = ws.active_doc()
+                    && let Some(ref c) = doc.collab
+                {
+                    c.client.rotate_tokens();
+                }
+            }
+            UiAction::DecideCollabKnock { peer_id, grant } => {
+                if let Some(doc) = ws.active_doc_mut()
+                    && let Some(ref mut c) = doc.collab
+                {
+                    c.decide_knock(peer_id, grant);
+                }
+            }
+            UiAction::ToggleFollowPeer(peer_id) => {
+                if let Some(doc) = ws.active_doc_mut()
+                    && let Some(ref mut c) = doc.collab
+                {
+                    if c.follow_peer_id == Some(peer_id) {
+                        c.follow_peer_id = None;
+                        ws.status_notice = Some("已退出视角跟随".into());
+                    } else {
+                        c.follow_peer_id = Some(peer_id);
+                        if let Some(p) = c.remote_peers.get(&peer_id) {
+                            ws.status_notice = Some(format!("正在跟随视角：{}", p.display_name));
+                        }
+                    }
+                }
+            }
+            UiAction::SetPeerRole { peer_id, role } => {
+                if let Some(doc) = ws.active_doc()
+                    && let Some(ref c) = doc.collab
+                {
+                    c.client.set_peer_role(peer_id, role);
+                }
+            }
+            UiAction::KickCollabPeer(peer_id) => {
+                if let Some(doc) = ws.active_doc()
+                    && let Some(ref c) = doc.collab
+                {
+                    c.client.kick_peer(peer_id);
+                }
             }
         }
         self.note_user_activity();
@@ -1257,9 +1527,30 @@ impl OneTextApp {
         let shift = self.modifiers.shift_key();
         match event.logical_key {
             Key::Named(NamedKey::Escape) => {
+                ws.close_collab_modal_if_open();
                 ws.modal = WorkspaceModal::None;
                 self.note_user_activity();
                 return true;
+            }
+            Key::Named(NamedKey::Tab) => {
+                if let WorkspaceModal::Collab {
+                    tab,
+                    ref mut focused_field,
+                    ..
+                } = ws.modal
+                {
+                    use onetext_workspace::{CollabModalField as F, CollabModalTab as T};
+                    *focused_field = match (tab, *focused_field) {
+                        (T::Share, F::DisplayName) => F::Passcode,
+                        (T::Share, F::Passcode) => F::RelayUrl,
+                        (T::Share, _) => F::DisplayName,
+                        (T::Join, F::DisplayName) => F::Passcode,
+                        (T::Join, F::Passcode) => F::JoinUrl,
+                        (T::Join, _) => F::DisplayName,
+                    };
+                    self.note_user_activity();
+                    return true;
+                }
             }
             Key::Named(NamedKey::Enter) => {
                 if let WorkspaceModal::InFileSearch { ref query } = ws.modal.clone() {
@@ -1342,6 +1633,30 @@ impl OneTextApp {
                             ws.browse_open_folder_into(parent);
                         }
                     }
+                    WorkspaceModal::Collab {
+                        focused_field,
+                        join_url,
+                        passcode_input,
+                        relay_url_input,
+                        display_name_input,
+                        ..
+                    } => {
+                        use onetext_workspace::CollabModalField as F;
+                        match focused_field {
+                            F::JoinUrl => {
+                                join_url.pop();
+                            }
+                            F::Passcode => {
+                                passcode_input.pop();
+                            }
+                            F::RelayUrl => {
+                                relay_url_input.pop();
+                            }
+                            F::DisplayName => {
+                                display_name_input.pop();
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 self.note_user_activity();
@@ -1351,6 +1666,34 @@ impl OneTextApp {
         }
 
         let primary_mod = self.modifiers.control_key() || self.modifiers.super_key();
+        // Support `Ctrl+V` paste directly into Collaboration modal fields!
+        if primary_mod
+            && matches!(event.logical_key, Key::Character(ref s) if s.eq_ignore_ascii_case("v"))
+            && matches!(ws.modal, WorkspaceModal::Collab { .. })
+        {
+            let (clip, _) = ws.clipboard.get_text();
+            let clean = clip.replace(['\r', '\n'], "").trim().to_string();
+            if !clean.is_empty()
+                && let WorkspaceModal::Collab {
+                    focused_field,
+                    join_url,
+                    passcode_input,
+                    relay_url_input,
+                    display_name_input,
+                    ..
+                } = &mut ws.modal
+            {
+                use onetext_workspace::CollabModalField as F;
+                match focused_field {
+                    F::JoinUrl => join_url.push_str(&clean),
+                    F::Passcode => passcode_input.push_str(&clean),
+                    F::RelayUrl => relay_url_input.push_str(&clean),
+                    F::DisplayName => display_name_input.push_str(&clean),
+                }
+            }
+            self.note_user_activity();
+            return true;
+        }
         if !primary_mod
             && !self.modifiers.alt_key()
             && let Some(ref txt) = event.text
@@ -1372,6 +1715,22 @@ impl OneTextApp {
                     | WorkspaceModal::NewFolder { input, .. }
                     | WorkspaceModal::RenameEntry { input, .. } => {
                         input.push_str(&clean);
+                    }
+                    WorkspaceModal::Collab {
+                        focused_field,
+                        join_url,
+                        passcode_input,
+                        relay_url_input,
+                        display_name_input,
+                        ..
+                    } => {
+                        use onetext_workspace::CollabModalField as F;
+                        match focused_field {
+                            F::JoinUrl => join_url.push_str(&clean),
+                            F::Passcode => passcode_input.push_str(&clean),
+                            F::RelayUrl => relay_url_input.push_str(&clean),
+                            F::DisplayName => display_name_input.push_str(&clean),
+                        }
                     }
                     WorkspaceModal::OpenFolder { .. }
                     | WorkspaceModal::ProjectManager { .. }
@@ -1429,6 +1788,22 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                     ws.status_notice = None;
                 }
                 self.note_user_activity();
+            }
+            AppUserEvent::CollabWakeup => {
+                let mut should_redraw = false;
+                if let Some(ref mut ws) = self.workspace {
+                    let (changed, follow_row) = ws.poll_collab();
+                    should_redraw = changed;
+                    if let Some(target_row) = follow_row
+                        && let Some(pane) = ws.panes.get_mut(ws.active_pane)
+                    {
+                        pane.scroll_y_px = pane.display_map.row_metrics(target_row).top_y_px.max(0.0);
+                        should_redraw = true;
+                    }
+                }
+                if should_redraw && let Some(ref win) = self.window {
+                    win.request_redraw();
+                }
             }
         }
     }
@@ -1493,7 +1868,15 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.shaper = Some(shaper);
-        self.workspace = Some(workspace);
+        let mut ws = workspace;
+        let wakeup_proxy = self.event_proxy.clone();
+        ws.collab.set_wakeup(Arc::new(move || {
+            let _ = wakeup_proxy.send_event(AppUserEvent::CollabWakeup);
+        }));
+        if let Some(url) = self.initial_collab_url.take() {
+            let _ = ws.join_collab_url(&url, None, None);
+        }
+        self.workspace = Some(ws);
         self.update_window_title();
 
         self.render_now(event_loop);
@@ -2369,7 +2752,20 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                         .last_ui
                         .hit_regions
                         .iter()
-                        .any(|(r, a)| r.contains(mx, my) && !matches!(a, UiAction::DismissOverlayMenu));
+                        .rev()
+                        .find(|(r, _)| r.contains(mx, my))
+                        .is_some_and(|(r, a)| {
+                            let is_full_scrim = matches!(a, UiAction::CloseModal)
+                                && r.x <= 1.0
+                                && r.y <= 1.0
+                                && r.w > 400.0
+                                && r.h > 300.0;
+                            !is_full_scrim
+                                && !matches!(
+                                    a,
+                                    UiAction::DismissOverlayMenu | UiAction::ConsumeModalClick
+                                )
+                        });
                     let over_text_pane = self
                         .last_ui
                         .panes
@@ -2733,6 +3129,16 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                         if max_x > 0.0 || pane.scroll_x_px > 0.0 {
                             pane.scroll_x_px = (pane.scroll_x_px + dx).clamp(0.0, max_x);
                         }
+                        // Manual user scrolling exits Follow Mode cleanly
+                        if dy.abs() > 0.5
+                            && let Some(doc_id) = Some(pane.doc_id)
+                            && let Some(doc) = ws.doc_mut(doc_id)
+                            && let Some(ref mut c) = doc.collab
+                            && c.follow_peer_id.is_some()
+                        {
+                            c.follow_peer_id = None;
+                            ws.status_notice = Some("已退出视角跟随".into());
+                        }
                         if let Some(ref win) = self.window {
                             win.request_redraw();
                         }
@@ -2748,6 +3154,7 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(ref mut ws) = self.workspace {
+            ws.shutdown_all_collab();
             ws.persist_now();
         }
         // Drop GPU renderer & swapchain surface BEFORE winit closes the Wayland/X11 display connection!

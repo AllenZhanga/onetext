@@ -16,8 +16,9 @@ STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 BIN_PATH="$ROOT_DIR/target/release/onetext"
-echo "==> Building OneText release binary..."
-(cd "$ROOT_DIR" && cargo build --release)
+RELAY_BIN_PATH="$ROOT_DIR/target/release/onetext-relay"
+echo "==> Building OneText & onetext-relay release binaries..."
+(cd "$ROOT_DIR" && cargo build --release --workspace)
 
 mkdir -p "$DIST_DIR"
 
@@ -29,6 +30,8 @@ mkdir -p "$PAYLOAD/share/icons/hicolor/scalable/apps"
 
 cp "$BIN_PATH" "$PAYLOAD/bin/onetext"
 chmod 0755 "$PAYLOAD/bin/onetext"
+cp "$RELAY_BIN_PATH" "$PAYLOAD/bin/onetext-relay"
+chmod 0755 "$PAYLOAD/bin/onetext-relay"
 cp "$ROOT_DIR/packaging/linux/dev.onetext.OneText.desktop" "$PAYLOAD/share/applications/dev.onetext.OneText.desktop"
 cp "$ROOT_DIR/assets/icons/onetext.svg" "$PAYLOAD/share/icons/hicolor/scalable/apps/dev.onetext.OneText.svg"
 
@@ -118,6 +121,7 @@ refresh_caches() {
 
 if [[ "$ACTION" == "uninstall" ]]; then
   rm -f "$BIN_DIR/onetext"
+  rm -f "$BIN_DIR/onetext-relay"
   rm -f "$APPS_DIR/${APP_ID}.desktop"
   rm -f "$ICON_BASE/scalable/apps/${APP_ID}.svg"
   for sz in 16 32 48 64 128 256 512; do
@@ -137,6 +141,7 @@ tail -n +"$ARCHIVE_LINE" "$0" | tar -xz -C "$TMP_EXTRACT"
 mkdir -p "$BIN_DIR" "$APPS_DIR" "$ICON_BASE/scalable/apps"
 
 install -m 0755 "$TMP_EXTRACT/bin/onetext" "$BIN_DIR/onetext"
+install -m 0755 "$TMP_EXTRACT/bin/onetext-relay" "$BIN_DIR/onetext-relay"
 install -m 0644 "$TMP_EXTRACT/share/icons/hicolor/scalable/apps/${APP_ID}.svg" \
   "$ICON_BASE/scalable/apps/${APP_ID}.svg"
 
@@ -156,6 +161,7 @@ echo "============================================================"
 echo " ✓ OneText v${VERSION} 安装完成！"
 echo "------------------------------------------------------------"
 echo " 可执行程序 : $BIN_DIR/onetext"
+echo " 中继服务器 : $BIN_DIR/onetext-relay"
 echo " 桌面启动器 : $APPS_DIR/${APP_ID}.desktop"
 echo " 应用图标   : $ICON_BASE/{scalable,16x16..512x512}/apps/${APP_ID}"
 echo "------------------------------------------------------------"
@@ -177,7 +183,7 @@ if command -v makepkg >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
   cat > "$PKG_WORK/PKGBUILD" << EOF
 pkgname=onetext
 pkgver=${VERSION}
-pkgrel=5
+pkgrel=6
 pkgdesc="Native Rust + wgpu 120Hz Code and Feishu-grade Markdown Editor"
 arch=('${ARCH}')
 url="https://github.com/AllenZhanga/onetext"
@@ -190,6 +196,7 @@ sha256sums=('SKIP')
 
 package() {
   install -Dm0755 "\$srcdir/bin/onetext" "\$pkgdir/usr/bin/onetext"
+  install -Dm0755 "\$srcdir/bin/onetext-relay" "\$pkgdir/usr/bin/onetext-relay"
   install -Dm0644 "\$srcdir/share/icons/hicolor/scalable/apps/dev.onetext.OneText.svg" \
     "\$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.onetext.OneText.svg"
   for sz in 16 32 48 64 128 256 512; do

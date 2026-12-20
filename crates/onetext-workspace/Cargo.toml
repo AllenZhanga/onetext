@@ -8,8 +8,10 @@ license.workspace = true
 arboard.workspace = true
 memchr.workspace = true
 notify.workspace = true
+onetext-crdt = { path = "../onetext-crdt" }
 onetext-display-map = { path = "../onetext-display-map" }
 onetext-markdown = { path = "../onetext-markdown" }
+onetext-relay = { path = "../onetext-relay" }
 onetext-rope = { path = "../onetext-rope" }
 onetext-syntax = { path = "../onetext-syntax" }
 rustc-hash.workspace = true

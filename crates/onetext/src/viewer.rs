@@ -266,11 +266,12 @@ fn render_image_viewer_pane(
         ));
         layer.images.push(ImageDraw {
             texture_id: handle.texture_id,
-            instance: ImageInstance {
-                bounds: [draw_x, draw_y, draw_w, draw_h],
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                params: [4.0, 1.0, 0.0, 0.0],
-            },
+            instance: ImageInstance::new(
+                [draw_x, draw_y, draw_w, draw_h],
+                [0.0, 0.0, 1.0, 1.0],
+                4.0,
+                1.0,
+            ),
         });
     } else {
         shaper.shape_styled(

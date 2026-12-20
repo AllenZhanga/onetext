@@ -129,7 +129,7 @@ pub struct GlyphInstance {
     pub color: [f32; 4],
 }
 
-/// Instanced bitmap quad primitive for `ImagePipeline` (48 bytes).
+/// Instanced bitmap quad primitive for `ImagePipeline` (64 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct ImageInstance {
@@ -139,6 +139,36 @@ pub struct ImageInstance {
     pub uv_rect: [f32; 4],
     /// `[corner_radius_px, opacity, 0.0, 0.0]`.
     pub params: [f32; 4],
+    /// Linear RGBA color tint (`[1.0; 4]` preserves source colors).
+    pub tint: [f32; 4],
+}
+
+impl ImageInstance {
+    #[inline]
+    pub const fn new(bounds: [f32; 4], uv_rect: [f32; 4], corner_radius: f32, opacity: f32) -> Self {
+        Self {
+            bounds,
+            uv_rect,
+            params: [corner_radius, opacity, 0.0, 0.0],
+            tint: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    #[inline]
+    pub const fn tinted(
+        bounds: [f32; 4],
+        uv_rect: [f32; 4],
+        corner_radius: f32,
+        opacity: f32,
+        tint: Rgba,
+    ) -> Self {
+        Self {
+            bounds,
+            uv_rect,
+            params: [corner_radius, opacity, 0.0, 0.0],
+            tint: tint.0,
+        }
+    }
 }
 
 /// Tagged image draw command referencing a GPU texture handle registered in `GpuRenderer`.
@@ -161,6 +191,7 @@ pub struct RenderLayer {
     pub mono_glyphs: Vec<GlyphInstance>,
     pub color_glyphs: Vec<GlyphInstance>,
     pub fg_quads: Vec<QuadInstance>,
+    pub fg_images: Vec<ImageDraw>,
     pub fg_mono_glyphs: Vec<GlyphInstance>,
 }
 
@@ -173,6 +204,7 @@ impl RenderLayer {
             mono_glyphs: Vec::with_capacity(glyph_cap),
             color_glyphs: Vec::with_capacity(32),
             fg_quads: Vec::with_capacity(32),
+            fg_images: Vec::new(),
             fg_mono_glyphs: Vec::with_capacity(128),
         }
     }
@@ -184,6 +216,7 @@ impl RenderLayer {
         self.mono_glyphs.clear();
         self.color_glyphs.clear();
         self.fg_quads.clear();
+        self.fg_images.clear();
         self.fg_mono_glyphs.clear();
     }
 
@@ -194,6 +227,7 @@ impl RenderLayer {
             && self.mono_glyphs.is_empty()
             && self.color_glyphs.is_empty()
             && self.fg_quads.is_empty()
+            && self.fg_images.is_empty()
             && self.fg_mono_glyphs.is_empty()
     }
 }

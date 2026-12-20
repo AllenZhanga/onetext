@@ -209,6 +209,38 @@ pub enum UiAction {
     SearchStep(bool),
     SubmitModal,
     CloseModal,
+    ConsumeModalClick,
+
+    // M3 Real-Time Collaboration
+    OpenCollabModal,
+    SwitchCollabTab(onetext_workspace::CollabModalTab),
+    FocusCollabField(onetext_workspace::CollabModalField),
+    ToggleCollabLanDiscoverable,
+    ToggleCollabRequireApproval,
+    ToggleCollabE2ee,
+    StartLocalCollabHost,
+    StartRelayCollabHost,
+    JoinCollabByUrl,
+    JoinCollabLanRoom {
+        addr: String,
+        room_id: String,
+        title: String,
+    },
+    CopyCollabLink {
+        editable: bool,
+    },
+    LeaveOrCloseCollab,
+    RotateCollabTokens,
+    DecideCollabKnock {
+        peer_id: u64,
+        grant: Option<onetext_workspace::PeerRole>,
+    },
+    ToggleFollowPeer(u64),
+    SetPeerRole {
+        peer_id: u64,
+        role: onetext_workspace::PeerRole,
+    },
+    KickCollabPeer(u64),
 }
 
 /// Per-pane geometry recorded during frame construction for accurate mouse hit-testing & scrolling.

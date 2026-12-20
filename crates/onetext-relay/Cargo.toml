@@ -1,0 +1,12 @@
+[package]
+name = "onetext-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Self-hostable WebSocket relay server, E2EE ChaCha20-Poly1305 crypto, WAL, and LAN discovery for OneText"
+
+[dependencies]
+getrandom.workspace = true
+onetext-crdt = { path = "../onetext-crdt" }
+serde.workspace = true
+serde_json.workspace = true

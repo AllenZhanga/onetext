@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/onetext-rope",
+    "crates/onetext-crdt",
+    "crates/onetext-relay",
     "crates/onetext-syntax",
     "crates/onetext-display-map",
     "crates/onetext-markdown",
@@ -20,6 +22,7 @@ arboard = { version = "3.4", default-features = false, features = ["wayland-data
 bytemuck = { version = "1.21", features = ["derive"] }
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 etagere = "0.2"
+getrandom = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"] }
 memchr = "2.7"
 memmap2 = "0.9"

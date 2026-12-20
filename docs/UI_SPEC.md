@@ -65,18 +65,14 @@
 
 ---
 
-## 4. 100% GPU 矢量图标规范（Vector Iconography）
+## 4. 图标与视觉资产规范（SVG Master → GPU Sprite Atlas）
 
-跨 Linux / SpinelOS / macOS / Windows 四端系统字体差异极大，**严禁使用特殊 Unicode 符号（如 `▸ ▾ ⋮ ◧ ⚙`）充当 UI 图标**（极易在部分系统回退为 `?` 豆腐块）。
+跨 Linux / SpinelOS / macOS / Windows 四端系统字体差异极大，**严禁使用特殊 Unicode 符号（如 `▸ ▾ ⋮ ◧ ⚙`）充当 UI 图标**，也禁止在业务代码中用矩形块/阶梯点拼凑低精度图标。
 
-所有 UI 图标统一由 `crates/onetext/src/icons.rs` 使用 `QuadInstance` SDF 几何图元实时合成：
+完整品牌图标、UI 图标网格、语义色板与构建流水线见 **[docs/ICON_SPEC.md](./ICON_SPEC.md)**：
 
-| 图标类别 | 视觉编码规范 |
-| :--- | :--- |
-| **品牌菜单 `[A ▾]`** | 渐变青蓝圆角徽标 / 极简几何折线 + 右侧微下拉箭头 |
-| **工具栏图标** | `SidebarPanel`（双栏外框 + 左侧填充条）、`Search`（圆环 + 斜柄）、`Plus`（十字）、`FolderPlus`（文件夹 + 角标 `+`）、`Sliders`（三横轨滑块，用于项目管理） |
-| **文件夹图标** | 项目根目录：`#38BDF8` 青蓝高亮文件夹；普通子目录：展开态 `#60A5FA` / 折叠态 `#EAB308` 琥珀色文件夹 + 等宽折叠箭头 |
-| **文件类型图标** | **Markdown (`.md`)**：天蓝文档框 + `M` 标识；**Rust (`.rs`)**：橙铜色 `#F97316` 代码徽标；**代码 (`.ts/.js/.py/.go/.c`)**：翠绿/紫蓝尖括号 `<>`；**配置 (`.toml/.json/.yaml`)**：灰紫齿轮/括号；**图片 (`.png/.jpg/.webp/.svg/.gif`)**：青绿相框 + 山峰太阳图形；**二进制/归档**：暗灰实心块图标 |
+- **品牌应用图标**：保留项目既有 `assets/icons/onetext-64.png`（及 `onetext.*` 多平台图标资产），不做修改。
+- **UI 与文件类型图集**：所有 `24×24` SVG 母稿维护于 `assets/icons/ui/`，打包为单张 `512×256` RGBA 精灵图集（`assets/icons/ui-atlas.png`），经 `include_bytes!` 嵌入二进制并由 `crates/onetext/src/icons.rs` 提交到 `RenderLayer::fg_images` 进行 **线性空间着色（tint）与单 Draw Call 合批渲染**。
 
 ---
 

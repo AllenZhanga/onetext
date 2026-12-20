@@ -70,6 +70,7 @@ impl WorkspaceSceneBuilder {
         scene: &mut SceneBatch,
     ) -> FrameUiOutput {
         scene.clear();
+        crate::icons::ensure_atlas_loaded(renderer);
         let mut out = FrameUiOutput::default();
         let theme = self.theme;
 
@@ -431,6 +432,7 @@ impl WorkspaceSceneBuilder {
 
             let primary_pt = doc.primary_head_point();
             let selections_snapshot = doc.selections.clone();
+            let remote_peers = doc.resolve_remote_peers_for_render();
             let md_doc_opt = doc.markdown.clone();
             let reveal_active_syntax = doc.md_reveal_active_line_syntax;
             let expanded_mermaid = doc.md_expanded_mermaid_rows.clone();
@@ -526,6 +528,26 @@ impl WorkspaceSceneBuilder {
                         &mut table_width_cache,
                         shape_code_line_with_highlights,
                     );
+                    if !remote_peers.is_empty() {
+                        render_remote_peer_overlay(
+                            &remote_peers,
+                            &snap,
+                            row,
+                            &self.line_scratch,
+                            0..self.line_scratch.len(),
+                            line_byte_range.start,
+                            line_byte_range.end + usize::from(row + 1 < total_lines),
+                            true,
+                            text_origin_x,
+                            line_y,
+                            rm.unit_line_height_px.max(1.0),
+                            cell_w,
+                            pane_rect,
+                            gutter_w,
+                            shaper,
+                            pane_layer,
+                        );
+                    }
                     continue;
                 }
 
@@ -747,6 +769,28 @@ impl WorkspaceSceneBuilder {
                         shaper,
                         pane_layer,
                     );
+
+                    // M3 Remote collaborator selections, colored carets & floating name pills!
+                    if !remote_peers.is_empty() {
+                        render_remote_peer_overlay(
+                            &remote_peers,
+                            &snap,
+                            row,
+                            seg_str,
+                            seg_r.clone(),
+                            seg_abs_start,
+                            seg_abs_end_with_nl,
+                            is_last_seg,
+                            text_origin_x,
+                            sub_y,
+                            unit_h,
+                            cell_w,
+                            pane_rect,
+                            gutter_w,
+                            shaper,
+                            pane_layer,
+                        );
+                    }
                 }
             }
 
@@ -1203,6 +1247,147 @@ fn decimal_digits(mut n: u32) -> u32 {
         d += 1;
     }
     d
+}
+
+/// Draws remote collaborator selection highlights, 2px colored carets, and floating name pills
+/// (collapsing gracefully to a subtle 6px dot when idle > 3s so text remains unobstructed).
+#[allow(clippy::too_many_arguments)]
+fn render_remote_peer_overlay(
+    peers: &[onetext_workspace::ResolvedRemotePeer],
+    snap: &onetext_rope::BufferSnapshot,
+    row: u32,
+    seg_str: &str,
+    seg_r: std::ops::Range<usize>,
+    seg_abs_start: usize,
+    seg_abs_end_with_nl: usize,
+    is_last_seg: bool,
+    text_origin_x: f32,
+    sub_y: f32,
+    unit_h: f32,
+    cell_w: f32,
+    pane_rect: Rect,
+    gutter_w: f32,
+    shaper: &mut TextShaper,
+    pane_layer: &mut RenderLayer,
+) {
+    let pill_style = TextStyle {
+        font_size_px: (shaper.metrics().font_size_px * 0.72).clamp(10.0, 12.0),
+        family: FontFamily::Sans,
+        bold: true,
+        italic: false,
+    };
+
+    for peer in peers {
+        // 1. Translucent selection highlight bar
+        if let Some(ref sr) = peer.selection_range
+            && sr.start < seg_abs_end_with_nl
+            && sr.end > seg_abs_start
+        {
+            let ls = sr.start.saturating_sub(seg_abs_start);
+            let le = sr.end.saturating_sub(seg_abs_start).min(seg_str.len());
+            let cs = TextShaper::visual_column_at_byte(seg_str, ls, TAB_SPACES) as f32;
+            let mut ce = TextShaper::visual_column_at_byte(seg_str, le, TAB_SPACES) as f32;
+            if is_last_seg && sr.end > seg_abs_start + seg_str.len() {
+                ce += 1.0;
+            }
+            let sx = (text_origin_x + cs * cell_w).max(pane_rect.x + gutter_w);
+            let ex = (text_origin_x + ce * cell_w)
+                .max(sx + 2.0)
+                .min(pane_rect.x + pane_rect.w);
+            if ex > sx {
+                pane_layer.bg_quads.push(QuadInstance::rounded(
+                    sx,
+                    sub_y,
+                    ex - sx,
+                    unit_h,
+                    3.0,
+                    Rgba::from_hex(peer.color_hex, 0.22),
+                    0.0,
+                    Rgba::TRANSPARENT,
+                ));
+            }
+        }
+
+        // 2. Colored 2px remote caret + active name pill / idle dot
+        let head_pt = snap.offset_to_point(peer.cursor_offset.min(snap.len()));
+        let col_b = head_pt.column as usize;
+        let on_seg = head_pt.row == row
+            && col_b >= seg_r.start
+            && (col_b < seg_r.end || (is_last_seg && col_b <= seg_r.end));
+        if !on_seg {
+            continue;
+        }
+        let local_col = col_b.saturating_sub(seg_r.start).min(seg_str.len());
+        let vis_col = TextShaper::visual_column_at_byte(seg_str, local_col, TAB_SPACES) as f32;
+        let cx = text_origin_x + vis_col * cell_w;
+        if cx < pane_rect.x + gutter_w - 1.0 || cx > pane_rect.x + pane_rect.w {
+            continue;
+        }
+
+        pane_layer.fg_quads.push(QuadInstance::rounded(
+            cx.round(),
+            sub_y + 1.0,
+            2.0,
+            (unit_h - 2.0).max(2.0),
+            1.0,
+            Rgba::from_hex(peer.color_hex, 0.95),
+            0.0,
+            Rgba::TRANSPARENT,
+        ));
+
+        if peer.recently_active {
+            let label = if peer.display_name.chars().count() > 14 {
+                let mut t: String = peer.display_name.chars().take(13).collect();
+                t.push('…');
+                t
+            } else {
+                peer.display_name.clone()
+            };
+            let tw = shaper.x_offset_for_styled_byte(&label, pill_style, label.len(), TAB_SPACES);
+            let pw = (tw + 10.0).ceil();
+            let ph = (pill_style.font_size_px + 6.0).ceil();
+            let px = cx.round().min((pane_rect.x + pane_rect.w - pw - 2.0).max(pane_rect.x));
+            let py = if sub_y >= pane_rect.y + ph + 2.0 {
+                sub_y - ph + 2.0
+            } else {
+                sub_y + unit_h - 1.0
+            };
+            pane_layer.fg_quads.push(QuadInstance::rounded(
+                px,
+                py,
+                pw,
+                ph,
+                4.0,
+                Rgba::from_hex(peer.color_hex, 0.94),
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+            shaper.shape_styled(
+                &label,
+                pill_style,
+                px + 5.0,
+                py,
+                ph,
+                px,
+                px + pw - 2.0,
+                TAB_SPACES,
+                Rgba::from_hex(0x0B1120, 1.0),
+                &mut pane_layer.fg_mono_glyphs,
+                &mut pane_layer.color_glyphs,
+            );
+        } else {
+            pane_layer.fg_quads.push(QuadInstance::rounded(
+                cx.round() - 2.0,
+                sub_y - 2.0,
+                6.0,
+                6.0,
+                3.0,
+                Rgba::from_hex(peer.color_hex, 0.92),
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+        }
+    }
 }
 
 // Keep unused import guard clean

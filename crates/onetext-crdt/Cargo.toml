@@ -1,0 +1,12 @@
+[package]
+name = "onetext-crdt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust run-compressed Tree-Fugue CRDT kernel, logical anchors, and per-replica undo for OneText"
+
+[dependencies]
+getrandom.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+smallvec.workspace = true

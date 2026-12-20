@@ -97,6 +97,7 @@ struct LayerSliceOffsets {
     mono_glyphs: Range<u32>,
     color_glyphs: Range<u32>,
     fg_quads: Range<u32>,
+    fg_images: Range<u32>,
     fg_mono_glyphs: Range<u32>,
 }
 
@@ -759,7 +760,8 @@ impl GpuRenderer {
                     attributes: &wgpu::vertex_attr_array![
                         0 => Float32x4,
                         1 => Float32x4,
-                        2 => Float32x4
+                        2 => Float32x4,
+                        3 => Float32x4
                     ],
                 }],
             },
@@ -1162,6 +1164,12 @@ impl GpuRenderer {
             }
             let img_end = self.scratch_images.len() as u32;
 
+            let fg_img_start = img_end;
+            for img in &layer.fg_images {
+                self.scratch_images.push((img.texture_id, img.instance));
+            }
+            let fg_img_end = self.scratch_images.len() as u32;
+
             self.scratch_layer_slices.push(LayerSliceOffsets {
                 scissor: layer.scissor,
                 bg_quads: bg_q_start..bg_q_end,
@@ -1169,6 +1177,7 @@ impl GpuRenderer {
                 mono_glyphs: m_start..m_end,
                 color_glyphs: c_start..c_end,
                 fg_quads: fg_q_start..fg_q_end,
+                fg_images: fg_img_start..fg_img_end,
                 fg_mono_glyphs: fm_start..fm_end,
             });
         }
@@ -1261,16 +1270,7 @@ impl GpuRenderer {
                 if !slice.images.is_empty() {
                     rpass.set_pipeline(&self.image_pipeline);
                     rpass.set_vertex_buffer(0, self.image_buf.buffer.slice(..));
-                    for idx in slice.images.clone() {
-                        let tex_id = self.scratch_images[idx as usize].0 as usize;
-                        let bg = &self
-                            .textures
-                            .get(tex_id)
-                            .unwrap_or(&self.textures[0])
-                            .bind_group;
-                        rpass.set_bind_group(1, bg, &[]);
-                        rpass.draw(0..6, idx..idx + 1);
-                    }
+                    draw_image_runs(&mut rpass, &self.scratch_images, &self.textures, slice.images.clone());
                 }
 
                 if !slice.mono_glyphs.is_empty() {
@@ -1291,6 +1291,12 @@ impl GpuRenderer {
                     rpass.set_pipeline(&self.quad_pipeline);
                     rpass.set_vertex_buffer(0, self.quad_buf.buffer.slice(..));
                     rpass.draw(0..6, slice.fg_quads.clone());
+                }
+
+                if !slice.fg_images.is_empty() {
+                    rpass.set_pipeline(&self.image_pipeline);
+                    rpass.set_vertex_buffer(0, self.image_buf.buffer.slice(..));
+                    draw_image_runs(&mut rpass, &self.scratch_images, &self.textures, slice.fg_images.clone());
                 }
 
                 if !slice.fg_mono_glyphs.is_empty() {
@@ -1374,6 +1380,43 @@ fn clamp_scissor(scissor: Option<[u32; 4]>, vp_w: u32, vp_h: u32) -> Option<(u32
             }
         }
     }
+}
+
+fn draw_image_runs<'a>(
+    rpass: &mut wgpu::RenderPass<'a>,
+    scratch_images: &[(u32, ImageInstance)],
+    textures: &'a [RegisteredTexture],
+    range: Range<u32>,
+) {
+    let start = range.start as usize;
+    let end = range.end as usize;
+    let Some(first) = scratch_images.get(start) else {
+        return;
+    };
+    if start >= end {
+        return;
+    }
+    let mut run_start = start;
+    let mut run_tex = first.0;
+    for (offset, (tex_id, _)) in scratch_images[start..end].iter().enumerate().skip(1) {
+        if *tex_id != run_tex {
+            let idx = start + offset;
+            let bg = &textures
+                .get(run_tex as usize)
+                .unwrap_or(&textures[0])
+                .bind_group;
+            rpass.set_bind_group(1, bg, &[]);
+            rpass.draw(0..6, run_start as u32..idx as u32);
+            run_start = idx;
+            run_tex = *tex_id;
+        }
+    }
+    let bg = &textures
+        .get(run_tex as usize)
+        .unwrap_or(&textures[0])
+        .bind_group;
+    rpass.set_bind_group(1, bg, &[]);
+    rpass.draw(0..6, run_start as u32..end as u32);
 }
 
 fn create_texture_with_bg(

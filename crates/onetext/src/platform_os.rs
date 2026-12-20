@@ -17,6 +17,7 @@ pub(crate) enum AppUserEvent {
     SavePathPicked { doc_id: DocId, path: PathBuf },
     FallbackInAppSaveAs(DocId),
     DialogCancelled,
+    CollabWakeup,
 }
 
 pub(crate) fn install_crash_diagnostic_hook() {

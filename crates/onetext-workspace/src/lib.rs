@@ -3,6 +3,7 @@
 //! `/` Slash Menu state, and Hot-Exit crash recovery persistence.
 
 mod clipboard;
+mod collab;
 mod document;
 mod extension;
 mod file_inspect;
@@ -22,7 +23,15 @@ use onetext_syntax::LanguageId;
 use serde::{Deserialize, Serialize};
 
 pub use clipboard::ClipboardHub;
+pub use collab::{
+    CollabConfig, CollabModalField, CollabModalTab, CollabPollResult, DocCollabSession,
+    RemotePeerView, ResolvedRemotePeer, RoomShareInfo, WorkspaceCollabHub,
+};
 pub use document::{DocId, Document, DocumentViewKind, Selection, TAB_SPACES};
+pub use onetext_relay::{
+    CollabConnectionStatus, DiscoveredLanRoom, KnockRequestInfo, PeerRole, RoomLink,
+    WakeupCallback, normalize_relay_addr,
+};
 pub use extension::{
     ActivityIconId, DockSlot, ExtensionRegistry, MarketplacePlugin, PanelDescriptor,
     WorkbenchDockState,
@@ -139,6 +148,15 @@ pub enum WorkspaceModal {
     ProjectManager {
         selected: usize,
     },
+    Collab {
+        tab: CollabModalTab,
+        focused_field: CollabModalField,
+        join_url: String,
+        passcode_input: String,
+        relay_url_input: String,
+        display_name_input: String,
+        feedback: Option<String>,
+    },
 }
 
 /// Active `/` Slash Command menu state in Live Markdown Mode.
@@ -205,6 +223,7 @@ pub struct Workspace {
     pub docks: WorkbenchDockState,
     pub terminal: TerminalPluginHost,
     pub project_search: ProjectSearchState,
+    pub collab: WorkspaceCollabHub,
     pub sidebar_visible: bool,
     pub sidebar_width_px: f32,
     pub left_panel_scroll_y_px: f32,
@@ -235,6 +254,7 @@ impl Workspace {
             docks: WorkbenchDockState::default(),
             terminal: TerminalPluginHost::new(),
             project_search: ProjectSearchState::new(),
+            collab: WorkspaceCollabHub::new(config_dir),
             sidebar_visible: true,
             sidebar_width_px: 260.0,
             left_panel_scroll_y_px: 0.0,
@@ -1257,6 +1277,57 @@ impl Workspace {
                     }
                 }
             }
+            WorkspaceModal::Collab {
+                tab,
+                join_url,
+                passcode_input,
+                relay_url_input,
+                display_name_input,
+                ..
+            } => {
+                self.collab.config.display_name = if display_name_input.trim().is_empty() {
+                    "OneText 用户".into()
+                } else {
+                    display_name_input.trim().to_string()
+                };
+                self.collab.config.passcode = passcode_input.trim().to_string();
+                self.collab.config.default_relay_url = relay_url_input.trim().to_string();
+                self.collab.save_config();
+
+                let res = match tab {
+                    CollabModalTab::Join => {
+                        let pass = (!passcode_input.trim().is_empty())
+                            .then(|| passcode_input.trim().to_string());
+                        self.join_collab_url(&join_url, pass, None).map(|_| ())
+                    }
+                    CollabModalTab::Share => {
+                        if !relay_url_input.trim().is_empty() {
+                            self.start_relay_collab_host(&relay_url_input).map(|_| ())
+                        } else {
+                            self.start_local_collab_host().map(|_| ())
+                        }
+                    }
+                };
+                match res {
+                    Ok(()) => {
+                        self.collab.stop_lan_scan();
+                    }
+                    Err(msg) => {
+                        self.modal = WorkspaceModal::Collab {
+                            tab,
+                            focused_field: match tab {
+                                CollabModalTab::Join => CollabModalField::JoinUrl,
+                                CollabModalTab::Share => CollabModalField::DisplayName,
+                            },
+                            join_url,
+                            passcode_input,
+                            relay_url_input,
+                            display_name_input,
+                            feedback: Some(msg),
+                        };
+                    }
+                }
+            }
         }
     }
 
@@ -1609,6 +1680,177 @@ impl Workspace {
         if !self.tabs.is_empty() {
             let focus_id = self.tabs[active_tab_idx.min(self.tabs.len() - 1)];
             self.focus_doc(focus_id);
+        }
+    }
+
+    // ========================================================================
+    // M3 Real-Time Collaboration Orchestration
+    // ========================================================================
+
+    /// Opens the Collaboration modal and starts on-demand LAN beacon discovery.
+    pub fn open_collab_modal(&mut self, initial_tab: CollabModalTab) {
+        self.collab.start_lan_scan();
+        let cfg = self.collab.config.clone();
+        self.modal = WorkspaceModal::Collab {
+            tab: initial_tab,
+            focused_field: match initial_tab {
+                CollabModalTab::Share => CollabModalField::DisplayName,
+                CollabModalTab::Join => CollabModalField::JoinUrl,
+            },
+            join_url: String::new(),
+            passcode_input: cfg.passcode,
+            relay_url_input: cfg.default_relay_url,
+            display_name_input: cfg.display_name,
+            feedback: None,
+        };
+    }
+
+    /// Closes the Collaboration modal and stops the LAN scanner so idle CPU stays strictly at 0%.
+    pub fn close_collab_modal_if_open(&mut self) {
+        if matches!(self.modal, WorkspaceModal::Collab { .. }) {
+            self.collab.stop_lan_scan();
+            self.modal = WorkspaceModal::None;
+        }
+    }
+
+    /// Starts one-click embedded local hosting for the currently active text document.
+    pub fn start_local_collab_host(&mut self) -> Result<String, String> {
+        let doc_id = self.active_doc_id();
+        let (title, initial_text, editable, already_collab) = match self.doc(doc_id) {
+            Some(d) => (
+                d.title.clone(),
+                d.snapshot().to_string(),
+                d.is_text_editable(),
+                d.collab.is_some(),
+            ),
+            None => return Err("当前文档不可用".into()),
+        };
+        if !editable {
+            return Err("仅文本 / Markdown 文档支持实时协作".into());
+        }
+        if already_collab {
+            return Err("当前文档已在协作中".into());
+        }
+        let cfg = self.collab.config.clone();
+        let wal_dir = self.collab.wal_dir();
+        let wakeup = self.collab.wakeup_cb();
+        let session = DocCollabSession::start_local_host(title, &initial_text, &cfg, wal_dir, wakeup)
+            .map_err(|e| format!("启动本机协作服务失败：{e}"))?;
+        let addr = session.share_host_port.clone();
+        if let Some(doc) = self.doc_mut(doc_id) {
+            doc.collab = Some(session);
+        }
+        self.status_notice = Some(format!("已在本机 ({addr}) 开启协作房间"));
+        Ok(addr)
+    }
+
+    /// Starts hosting the active text document on an external standalone `onetext-relay` server.
+    pub fn start_relay_collab_host(&mut self, relay_url: &str) -> Result<String, String> {
+        let doc_id = self.active_doc_id();
+        let (title, initial_text, editable, already_collab) = match self.doc(doc_id) {
+            Some(d) => (
+                d.title.clone(),
+                d.snapshot().to_string(),
+                d.is_text_editable(),
+                d.collab.is_some(),
+            ),
+            None => return Err("当前文档不可用".into()),
+        };
+        if !editable {
+            return Err("仅文本 / Markdown 文档支持实时协作".into());
+        }
+        if already_collab {
+            return Err("当前文档已在协作中".into());
+        }
+        self.collab.config.default_relay_url = relay_url.trim().to_string();
+        self.collab.save_config();
+
+        let cfg = self.collab.config.clone();
+        let wal_dir = self.collab.wal_dir();
+        let wakeup = self.collab.wakeup_cb();
+        let session =
+            DocCollabSession::start_relay_host(relay_url, title, &initial_text, &cfg, wal_dir, wakeup)?;
+        let addr = session.share_host_port.clone();
+        if let Some(doc) = self.doc_mut(doc_id) {
+            doc.collab = Some(session);
+        }
+        self.status_notice = Some(format!("正在连接中继服务器 {addr}..."));
+        Ok(addr)
+    }
+
+    /// Joins a remote collaboration room from a `onetext://...` URL (or LAN knock).
+    /// Creates an isolated guest tab (`file_path: None`) so local files are never overwritten.
+    pub fn join_collab_url(
+        &mut self,
+        raw_url: &str,
+        passcode: Option<String>,
+        fallback_title: Option<String>,
+    ) -> Result<DocId, String> {
+        let link = RoomLink::parse(raw_url)
+            .ok_or_else(|| "链接格式无效，应为 onetext://host:port/r/<room>?t=<token>#k=<key>".to_string())?;
+        let title = fallback_title.unwrap_or_else(|| format!("协作-{}", &link.room_id[..link.room_id.len().min(6)]));
+        let cfg = self.collab.config.clone();
+        let wal_dir = self.collab.wal_dir();
+        let wakeup = self.collab.wakeup_cb();
+        let session = DocCollabSession::join_room(link, passcode, title.clone(), &cfg, wal_dir, wakeup);
+        let id = DocId(self.next_doc_seq);
+        self.next_doc_seq += 1;
+        let doc = Document::new_collab_guest(id, title, session);
+        self.register_and_focus_doc(doc);
+        self.status_notice = Some("正在加入协作房间...".into());
+        Ok(id)
+    }
+
+    /// Leaves or closes the active document's collaboration session (keeps local text content intact!).
+    pub fn leave_active_collab(&mut self) {
+        if let Some(doc) = self.active_doc_mut()
+            && let Some(mut session) = doc.collab.take()
+        {
+            let was_owner = session.is_owner();
+            session.shutdown();
+            self.status_notice = Some(if was_owner {
+                "已关闭协作房间（文档内容已保留）".into()
+            } else {
+                "已退出协作房间（可按 Ctrl+S 另存为本地副本）".into()
+            });
+        }
+    }
+
+    /// Polls all collaborative documents and LAN beacons without blocking the UI thread.
+    /// Returns `(any_changed, follow_target_row_for_active_doc)`.
+    pub fn poll_collab(&mut self) -> (bool, Option<u32>) {
+        let mut changed = self.collab.poll_lan_rooms();
+        let active_id = self.active_doc_id();
+        let mut follow_row = None;
+        let mut latest_notice = None;
+
+        for doc in &mut self.documents {
+            if doc.collab.is_some() {
+                let res = doc.poll_collab();
+                if res.changed {
+                    changed = true;
+                }
+                if doc.id == active_id && res.follow_target_row.is_some() {
+                    follow_row = res.follow_target_row;
+                }
+                if let Some(n) = res.notice {
+                    latest_notice = Some(n);
+                }
+            }
+        }
+        if let Some(n) = latest_notice {
+            self.status_notice = Some(n);
+        }
+        (changed, follow_row)
+    }
+
+    /// Cleanly shuts down all active collaboration sessions and LAN scanner (called on exit).
+    pub fn shutdown_all_collab(&mut self) {
+        self.collab.stop_lan_scan();
+        for doc in &mut self.documents {
+            if let Some(mut session) = doc.collab.take() {
+                session.shutdown();
+            }
         }
     }
 }
@@ -2117,5 +2359,89 @@ mod tests {
         assert!(!ws2.soft_wrap);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collapsed_local_cursor_stays_collapsed_on_remote_insert() {
+        let mut ws = Workspace::bootstrap(None, None);
+        let cfg = CollabConfig::default();
+        let host_id = ws.create_untitled_tab();
+        ws.doc_mut(host_id).unwrap().insert_text("abcd");
+        ws.doc_mut(host_id).unwrap().set_single_cursor(2); // between 'b' and 'c'
+
+        let host_session = DocCollabSession::start_local_host(
+            "test.md".into(),
+            "abcd",
+            &cfg,
+            None,
+            None,
+        )
+        .unwrap();
+        let addr = host_session.share_host_port.clone();
+        ws.doc_mut(host_id).unwrap().collab = Some(host_session);
+
+        // Wait for RoomCreated and get edit link.
+        let edit_link = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let _ = ws.poll_collab();
+                if let Some(link) = ws
+                    .active_doc()
+                    .and_then(|d| d.collab.as_ref())
+                    .and_then(|c| c.share_info.as_ref())
+                    .filter(|i| !i.edit_token.is_empty())
+                    .map(|i| {
+                        RoomLink {
+                            host_port: format!(
+                                "127.0.0.1:{}",
+                                addr.rsplit(':').next().unwrap_or("18765")
+                            ),
+                            room_id: i.room_id.clone(),
+                            token: i.edit_token.clone(),
+                            requires_passcode: false,
+                            e2ee_key_b64: i.e2ee_key_b64.clone(),
+                        }
+                        .format()
+                    })
+                {
+                    break link;
+                }
+                assert!(std::time::Instant::now() < deadline, "host room timeout");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        // Second peer inserts "XYZ" right at byte offset 2 (our collapsed caret!).
+        let guest_id = ws.join_collab_url(&edit_link, None, Some("guest.md".into())).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let _ = ws.poll_collab();
+            if ws.doc(guest_id).unwrap().buffer.to_string() == "abcd" {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "guest sync timeout");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ws.doc_mut(guest_id).unwrap().set_single_cursor(2);
+        ws.doc_mut(guest_id).unwrap().insert_text("XYZ");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let _ = ws.poll_collab();
+            if ws.doc(host_id).unwrap().buffer.to_string() == "abXYZcd" {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "host receive timeout");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let host_doc = ws.doc(host_id).unwrap();
+        let snap = host_doc.snapshot();
+        assert!(
+            host_doc.primary().is_empty(&snap),
+            "collapsed caret expanded into selection: {:?}",
+            host_doc.primary().byte_range(&snap)
+        );
+        ws.shutdown_all_collab();
     }
 }

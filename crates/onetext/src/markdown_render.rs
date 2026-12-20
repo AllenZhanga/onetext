@@ -428,11 +428,12 @@ pub fn render_live_markdown_row(
             let iy = line_y + (line_h - draw_h) * 0.5;
             layer.images.push(ImageDraw {
                 texture_id: img_handle.texture_id,
-                instance: ImageInstance {
-                    bounds: [img_x, iy, draw_w, draw_h],
-                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                    params: [8.0, 1.0, 0.0, 0.0],
-                },
+                instance: ImageInstance::new(
+                    [img_x, iy, draw_w, draw_h],
+                    [0.0, 0.0, 1.0, 1.0],
+                    8.0,
+                    1.0,
+                ),
             });
         } else {
             layer.bg_quads.push(QuadInstance::rounded(

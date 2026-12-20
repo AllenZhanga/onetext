@@ -284,6 +284,13 @@ fn build_app_category_items(ws: &Workspace, cat: AppMenuCategory) -> Vec<MenuIte
                 danger: false,
                 action: UiAction::EditorSaveAs,
             },
+            MenuItemSpec::Command {
+                icon: Some(VectorIcon::Layers),
+                label: "实时协作...".into(),
+                shortcut: "",
+                danger: false,
+                action: UiAction::OpenCollabModal,
+            },
             MenuItemSpec::Divider,
             MenuItemSpec::Command {
                 icon: Some(VectorIcon::Close),

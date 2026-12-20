@@ -162,6 +162,7 @@ struct ImageIn {
     @location(0) bounds: vec4<f32>,
     @location(1) uv_rect: vec4<f32>,
     @location(2) params: vec4<f32>, // [corner_radius, opacity, 0, 0]
+    @location(3) tint: vec4<f32>,   // linear RGBA color tint
 };
 
 struct ImageOut {
@@ -170,6 +171,7 @@ struct ImageOut {
     @location(1) local_pos: vec2<f32>,
     @location(2) half_size: vec2<f32>,
     @location(3) params: vec2<f32>,
+    @location(4) tint: vec4<f32>,
 };
 
 @vertex
@@ -184,6 +186,7 @@ fn vs_image(@builtin(vertex_index) v_idx: u32, inst: ImageIn) -> ImageOut {
     out.local_pos = px - center;
     out.half_size = inst.bounds.zw * 0.5;
     out.params = inst.params.xy;
+    out.tint = inst.tint;
     return out;
 }
 
@@ -192,9 +195,9 @@ fn fs_image(in: ImageOut) -> @location(0) vec4<f32> {
     let dist = sdf_rounded_box(in.local_pos, in.half_size, in.params.x);
     let mask = 1.0 - smoothstep(-0.5, 0.5, dist);
     let sample = textureSample(image_tex, image_sampler, in.uv);
-    let a = sample.a * in.params.y * mask;
+    let a = sample.a * in.tint.a * in.params.y * mask;
     if a <= 0.004 {
         discard;
     }
-    return vec4<f32>(sample.rgb, a);
+    return vec4<f32>(sample.rgb * in.tint.rgb, a);
 }

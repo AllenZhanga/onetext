@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use onetext_crdt::UndoKind;
 use onetext_display_map::MarkdownViewMode;
 use onetext_markdown::{
     MarkdownDocument, MdBlockKind, SlashCommand, plan_toggle_inline_delimiter,
@@ -14,6 +15,7 @@ use smallvec::{SmallVec, smallvec};
 use unicode_width::UnicodeWidthChar;
 
 use crate::clipboard::ClipboardHub;
+use crate::collab::{CollabPollResult, DocCollabSession, ResolvedRemotePeer};
 use crate::file_inspect::{FileOpenDisposition, inspect_file_for_open};
 
 /// Multi-modal presentation state for an open tab: editable text/code, GPU image preview, binary guard, or Marketplace Plugin Detail page.
@@ -140,6 +142,10 @@ pub struct Document {
     pub md_expanded_mermaid_rows: Vec<u32>,
     pub view_kind: DocumentViewKind,
 
+    /// Optional real-time collaboration session (`None` = zero overhead for local-only docs).
+    pub collab: Option<DocCollabSession>,
+    last_undo_kind: UndoCoalesceKind,
+
     undo_stack: Vec<UndoCheckpoint>,
     redo_stack: Vec<UndoCheckpoint>,
 }
@@ -159,6 +165,22 @@ impl Document {
             LanguageId::PlainText,
             DocumentViewKind::PluginDetail { plugin_id },
         )
+    }
+
+    /// Creates an isolated guest tab for joining a remote collaboration room.
+    /// `file_path` is strictly `None` so remote peers can never overwrite local files on disk.
+    pub fn new_collab_guest(id: DocId, title: String, session: DocCollabSession) -> Self {
+        let lang = LanguageId::from_path(Path::new(&title));
+        let mut doc = Self::from_parts(
+            id,
+            Buffer::new(session.crdt.local_replica()),
+            None,
+            title,
+            lang,
+            DocumentViewKind::TextEditor,
+        );
+        doc.collab = Some(session);
+        doc
     }
 
     pub fn open_file(id: DocId, path: PathBuf) -> io::Result<Self> {
@@ -279,9 +301,99 @@ impl Document {
             md_reveal_active_line_syntax: false,
             md_expanded_mermaid_rows: Vec::new(),
             view_kind,
+            collab: None,
+            last_undo_kind: UndoCoalesceKind::Discrete,
             undo_stack: Vec::with_capacity(if is_text { 64 } else { 0 }),
             redo_stack: Vec::new(),
         }
+    }
+
+    /// True when this document is joined in read-only collaboration mode (`Viewer` or awaiting approval).
+    #[inline]
+    pub fn is_collab_read_only(&self) -> bool {
+        self.collab.as_ref().is_some_and(|c| !c.can_write())
+    }
+
+    /// Polls incoming collaboration events and applies remote CRDT patches onto the `Rope`.
+    pub fn poll_collab(&mut self) -> CollabPollResult {
+        let Some(ref mut collab) = self.collab else {
+            return CollabPollResult::default();
+        };
+        let res = collab.poll();
+        if !res.patches.is_empty() {
+            let snap = self.buffer.snapshot();
+            let mut offsets: SmallVec<[(usize, usize); 4]> = self
+                .selections
+                .iter()
+                .map(|s| s.resolve_offsets(&snap))
+                .collect();
+
+            for patch in &res.patches {
+                let r_start = self.buffer.floor_char_boundary(patch.byte_range.start.min(self.buffer.len()));
+                let r_end = self.buffer.floor_char_boundary(patch.byte_range.end.min(self.buffer.len()).max(r_start));
+                let ep = self.buffer.edit(r_start..r_end, &patch.replacement);
+                for (a, h) in &mut offsets {
+                    if *a == *h {
+                        // Keep a collapsed local caret collapsed when remote text is inserted at it.
+                        let next = ep.transform_offset(*a, Bias::Left);
+                        *a = next;
+                        *h = next;
+                    } else {
+                        *a = ep.transform_offset(*a, Bias::Left);
+                        *h = ep.transform_offset(*h, Bias::Right);
+                    }
+                }
+            }
+            let new_snap = self.buffer.snapshot();
+            self.selections.clear();
+            for (a, h) in offsets {
+                self.selections.push(Selection::span(&new_snap, a, h));
+            }
+            if self.selections.is_empty() {
+                self.selections.push(Selection::collapsed(&new_snap, 0));
+            }
+            self.primary_selection = self.primary_selection.min(self.selections.len() - 1);
+            self.dirty = true;
+            self.rebuild_derived_trees(None);
+        }
+        // Sync guest tab title if host sent a cleaner title on Welcome.
+        if let Some(ref c) = self.collab
+            && self.file_path.is_none()
+            && !c.room_title.is_empty()
+            && self.title != c.room_title
+        {
+            self.title = c.room_title.clone();
+            let new_lang = LanguageId::from_path(Path::new(&self.title));
+            if new_lang != self.syntax.language() {
+                let snap = self.buffer.snapshot();
+                self.syntax.set_language(new_lang, snap.rope(), snap.version() + 1);
+                if new_lang == LanguageId::Markdown {
+                    self.markdown = Some(MarkdownDocument::parse(snap.rope(), snap.version() + 1));
+                }
+            }
+        }
+        res
+    }
+
+    /// Broadcasts local cursor/selection/viewport row to peers (throttled ~30Hz).
+    pub fn broadcast_local_presence(&mut self, top_visible_row: u32) {
+        if self.collab.is_none() {
+            return;
+        }
+        let snap = self.buffer.snapshot();
+        let prim = self.primary();
+        let (a, h) = prim.resolve_offsets(&snap);
+        let sel_opt = (a != h).then_some(a);
+        if let Some(ref mut collab) = self.collab {
+            collab.broadcast_presence(h, sel_opt, top_visible_row);
+        }
+    }
+
+    /// Resolves all remote collaborator cursors/selections for direct GPU rendering in `scene.rs`.
+    pub fn resolve_remote_peers_for_render(&self) -> Vec<ResolvedRemotePeer> {
+        self.collab
+            .as_ref()
+            .map_or_else(Vec::new, DocCollabSession::resolve_peers)
     }
 
     #[inline]
@@ -513,6 +625,11 @@ impl Document {
     }
 
     fn record_undo(&mut self, kind: UndoCoalesceKind) {
+        self.last_undo_kind = kind;
+        // Collaborative documents use Per-Replica CRDT Undo (never clone full Rope snapshots!).
+        if self.collab.is_some() {
+            return;
+        }
         let now = Instant::now();
         if kind != UndoCoalesceKind::Discrete
             && let Some(last) = self.undo_stack.last()
@@ -584,8 +701,26 @@ impl Document {
         self.rebuild_derived_trees(None);
     }
 
-    /// `Ctrl + Z`: `O(1)` Undo restoring exact text & multi-cursor selections.
+    /// `Ctrl + Z`: `O(1)` Undo restoring exact text & multi-cursor selections
+    /// (or Per-Replica CRDT Undo when collaborating so peer edits are preserved!).
     pub fn undo(&mut self) -> bool {
+        if self.collab.is_some() {
+            if self.is_collab_read_only() {
+                return false;
+            }
+            let res = self.collab.as_mut().and_then(|c| {
+                let (ops, patches, cursor) = c.undo.undo(&mut c.crdt)?;
+                if !ops.is_empty() {
+                    c.client.push_ops(ops);
+                }
+                Some((patches, cursor))
+            });
+            let Some((patches, cursor)) = res else {
+                return false;
+            };
+            self.apply_crdt_patches_and_cursor(&patches, cursor);
+            return true;
+        }
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
@@ -595,8 +730,25 @@ impl Document {
         true
     }
 
-    /// `Ctrl + Shift + Z` / `Ctrl + Y`: `O(1)` Redo.
+    /// `Ctrl + Shift + Z` / `Ctrl + Y`: `O(1)` Redo (or Per-Replica CRDT Redo when collaborating).
     pub fn redo(&mut self) -> bool {
+        if self.collab.is_some() {
+            if self.is_collab_read_only() {
+                return false;
+            }
+            let res = self.collab.as_mut().and_then(|c| {
+                let (ops, patches, cursor) = c.undo.redo(&mut c.crdt)?;
+                if !ops.is_empty() {
+                    c.client.push_ops(ops);
+                }
+                Some((patches, cursor))
+            });
+            let Some((patches, cursor)) = res else {
+                return false;
+            };
+            self.apply_crdt_patches_and_cursor(&patches, cursor);
+            return true;
+        }
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
@@ -606,11 +758,44 @@ impl Document {
         true
     }
 
+    fn apply_crdt_patches_and_cursor(
+        &mut self,
+        patches: &[onetext_crdt::TextPatch],
+        cursor: Option<usize>,
+    ) {
+        for patch in patches {
+            let s = self.buffer.floor_char_boundary(patch.byte_range.start.min(self.buffer.len()));
+            let e = self.buffer.floor_char_boundary(patch.byte_range.end.min(self.buffer.len()).max(s));
+            self.buffer.edit(s..e, &patch.replacement);
+        }
+        self.dirty = true;
+        self.rebuild_derived_trees(None);
+        if let Some(c) = cursor {
+            self.set_single_cursor(c.min(self.buffer.len()));
+        }
+    }
+
+    #[inline]
+    fn current_collab_undo_kind(&self) -> UndoKind {
+        match self.last_undo_kind {
+            UndoCoalesceKind::Discrete => UndoKind::Discrete,
+            UndoCoalesceKind::Typing => UndoKind::Typing,
+            UndoCoalesceKind::Deleting => UndoKind::Deleting,
+        }
+    }
+
     fn apply_single_buffer_edit(&mut self, range: Range<usize>, new_text: &str) {
+        if self.is_collab_read_only() {
+            return;
+        }
         let old_snap = self.buffer.snapshot();
         let start_pt = old_snap.offset_to_point(range.start);
         let old_end_pt = old_snap.offset_to_point(range.end);
 
+        let kind = self.current_collab_undo_kind();
+        if let Some(ref mut collab) = self.collab {
+            collab.apply_local_edit(range.clone(), new_text, kind);
+        }
         self.buffer.edit(range.clone(), new_text);
         self.dirty = true;
 
@@ -661,7 +846,7 @@ impl Document {
 
     /// Inserts `text` across all active cursors/selections atomically.
     pub fn insert_text(&mut self, text: &str) {
-        if text.is_empty() {
+        if text.is_empty() || self.is_collab_read_only() {
             return;
         }
         let kind = if text.len() <= 4 && !text.contains(char::is_whitespace) {
@@ -686,7 +871,11 @@ impl Document {
             .iter()
             .map(|s| s.byte_range(&snap))
             .collect();
+        let ukind = self.current_collab_undo_kind();
         for r in ranges.iter().rev() {
+            if let Some(ref mut collab) = self.collab {
+                collab.apply_local_edit(r.clone(), text, ukind);
+            }
             self.buffer.edit(r.clone(), text);
         }
         self.dirty = true;
@@ -705,6 +894,9 @@ impl Document {
     }
 
     pub fn insert_newline_with_indent(&mut self) {
+        if self.is_collab_read_only() {
+            return;
+        }
         self.record_undo(UndoCoalesceKind::Discrete);
         self.normalize_selections();
 
@@ -757,6 +949,9 @@ impl Document {
     }
 
     pub fn backspace(&mut self, by_word: bool) {
+        if self.is_collab_read_only() {
+            return;
+        }
         self.normalize_selections();
         let snap = self.buffer.snapshot();
         let any_non_empty = self.selections.iter().any(|s| !s.is_empty(&snap));
@@ -791,6 +986,9 @@ impl Document {
     }
 
     pub fn delete_forward(&mut self, by_word: bool) {
+        if self.is_collab_read_only() {
+            return;
+        }
         self.normalize_selections();
         let snap = self.buffer.snapshot();
         let any_non_empty = self.selections.iter().any(|s| !s.is_empty(&snap));
@@ -831,8 +1029,12 @@ impl Document {
             return;
         }
 
+        let ukind = self.current_collab_undo_kind();
         for r in ranges.iter().rev() {
             if !r.is_empty() {
+                if let Some(ref mut collab) = self.collab {
+                    collab.apply_local_edit(r.clone(), "", ukind);
+                }
                 self.buffer.delete(r.clone());
             }
         }
@@ -884,6 +1086,9 @@ impl Document {
         let any_selection = self.selections.iter().any(|s| !s.is_empty(&snap));
         if any_selection {
             self.copy_to_clipboard(clipboard);
+            if self.is_collab_read_only() {
+                return;
+            }
             self.record_undo(UndoCoalesceKind::Discrete);
             let ranges: Vec<Range<usize>> = self
                 .selections
@@ -899,6 +1104,9 @@ impl Document {
             let mut copied = snap.slice_to_string(line_r.clone());
             copied.push('\n');
             clipboard.set_text(copied, true);
+            if self.is_collab_read_only() {
+                return;
+            }
 
             let cut_range = if pt.row + 1 < total_rows {
                 line_r.start..(line_r.end + 1)
@@ -922,6 +1130,9 @@ impl Document {
 
     /// `Ctrl + V`: Pastes from OS clipboard (with smart whole-line insertion and smart Markdown `[label](url)` link wrapping!).
     pub fn paste_from_clipboard(&mut self, clipboard: &mut ClipboardHub) {
+        if self.is_collab_read_only() {
+            return;
+        }
         let (text, is_line_wise) = clipboard.get_text();
         if text.is_empty() {
             return;
@@ -976,6 +1187,9 @@ impl Document {
 
     /// `Ctrl + /`: Toggles line comments on all lines touched by current selections.
     pub fn toggle_line_comment(&mut self) {
+        if self.is_collab_read_only() {
+            return;
+        }
         let Some(prefix) = self.syntax.language().line_comment_prefix() else {
             return;
         };
@@ -1011,11 +1225,18 @@ impl Document {
                 if let Some(rest) = after.strip_prefix(prefix) {
                     let remove_len = prefix.len() + usize::from(rest.starts_with(' '));
                     let s = lr.start + ws_len;
+                    if let Some(ref mut collab) = self.collab {
+                        collab.apply_local_edit(s..(s + remove_len), "", UndoKind::Discrete);
+                    }
                     self.buffer.delete(s..(s + remove_len));
                 }
             } else if !line.trim().is_empty() {
                 let insert_at = lr.start + ws_len;
-                self.buffer.insert(insert_at, &format!("{prefix} "));
+                let ins = format!("{prefix} ");
+                if let Some(ref mut collab) = self.collab {
+                    collab.apply_local_edit(insert_at..insert_at, &ins, UndoKind::Discrete);
+                }
+                self.buffer.insert(insert_at, &ins);
             }
         }
         self.dirty = true;
@@ -1119,6 +1340,9 @@ impl Document {
 
     /// Clicks a Markdown `- [ ]` / `- [x]` checkbox on `row`, toggling `[ ]` ↔ `[x]` directly in the `Rope`.
     pub fn toggle_markdown_checkbox(&mut self, row: u32) -> bool {
+        if self.is_collab_read_only() {
+            return false;
+        }
         let Some(ref md) = self.markdown else {
             return false;
         };
@@ -1142,6 +1366,9 @@ impl Document {
 
     /// Wraps or unwraps the primary selection with `delim` (`**`, `*`, `~~`, `` ` ``).
     pub fn toggle_markdown_inline_delimiter(&mut self, delim: &str) {
+        if self.is_collab_read_only() {
+            return;
+        }
         let snap = self.buffer.snapshot();
         let r = self.primary().byte_range(&snap);
         self.record_undo(UndoCoalesceKind::Discrete);
@@ -1153,6 +1380,9 @@ impl Document {
 
     /// `Ctrl + K` in Markdown: Wraps primary selection into `[label](https://)` and selects `https://`.
     pub fn wrap_markdown_link(&mut self) {
+        if self.is_collab_read_only() {
+            return;
+        }
         let snap = self.buffer.snapshot();
         let r = self.primary().byte_range(&snap);
         let label = snap.slice_to_string(r.clone());
@@ -1166,6 +1396,9 @@ impl Document {
 
     /// Executes a `/` Slash Command, replacing `slash_byte_offset..cursor` with `cmd.template`.
     pub fn execute_slash_command(&mut self, slash_byte_offset: usize, cmd: &SlashCommand) {
+        if self.is_collab_read_only() {
+            return;
+        }
         let cur = self.primary_head_offset();
         let start = slash_byte_offset.min(cur);
         self.record_undo(UndoCoalesceKind::Discrete);
@@ -1175,6 +1408,9 @@ impl Document {
 
     /// Moves Markdown block `block_idx` before `target_row` in one atomic undoable transaction (`⋮⋮` drag handle!).
     pub fn move_markdown_block(&mut self, block_idx: usize, target_row: u32) -> bool {
+        if self.is_collab_read_only() {
+            return false;
+        }
         let snap = self.buffer.snapshot();
         let Some(ref md) = self.markdown else {
             return false;
@@ -1187,6 +1423,9 @@ impl Document {
 
         self.record_undo(UndoCoalesceKind::Discrete);
         if dst_offset <= del_range.start {
+            if let Some(ref mut collab) = self.collab {
+                collab.apply_local_edit(del_range.clone(), "", UndoKind::Discrete);
+            }
             self.buffer.delete(del_range);
             let mut ins = moved_text;
             if dst_offset == self.buffer.len()
@@ -1195,12 +1434,18 @@ impl Document {
             {
                 ins.insert(0, '\n');
             }
+            if let Some(ref mut collab) = self.collab {
+                collab.apply_local_edit(dst_offset..dst_offset, &ins, UndoKind::Discrete);
+            }
             self.buffer.insert(dst_offset, &ins);
             self.dirty = true;
             self.rebuild_derived_trees(None);
             self.set_single_cursor(dst_offset);
         } else {
             let adj_dst = dst_offset - (del_range.end - del_range.start);
+            if let Some(ref mut collab) = self.collab {
+                collab.apply_local_edit(del_range.clone(), "", UndoKind::Discrete);
+            }
             self.buffer.delete(del_range);
             let mut ins = moved_text;
             let insert_pos = adj_dst.min(self.buffer.len());
@@ -1209,6 +1454,9 @@ impl Document {
                 && self.buffer.char_at(insert_pos - 1) != Some('\n')
             {
                 ins.insert(0, '\n');
+            }
+            if let Some(ref mut collab) = self.collab {
+                collab.apply_local_edit(insert_pos..insert_pos, &ins, UndoKind::Discrete);
             }
             self.buffer.insert(insert_pos, &ins);
             self.dirty = true;
@@ -1257,6 +1505,9 @@ impl Document {
                 return true;
             }
             // Last cell + Tab -> automatically append a formatted new row!
+            if self.is_collab_read_only() {
+                return true;
+            }
             let formatted = tbl.with_added_row(r_idx);
             let tbl_range = tbl.byte_range.clone();
             self.record_undo(UndoCoalesceKind::Discrete);
@@ -1290,6 +1541,9 @@ impl Document {
     }
 
     pub fn table_insert_row_below(&mut self) -> bool {
+        if self.is_collab_read_only() {
+            return false;
+        }
         let head = self.primary_head_offset();
         let row = self.primary_head_point().row;
         let Some(ref md) = self.markdown else {
@@ -1312,6 +1566,9 @@ impl Document {
     }
 
     pub fn table_insert_col_right(&mut self) -> bool {
+        if self.is_collab_read_only() {
+            return false;
+        }
         let head = self.primary_head_offset();
         let row = self.primary_head_point().row;
         let Some(ref md) = self.markdown else {
@@ -1334,6 +1591,9 @@ impl Document {
     }
 
     pub fn format_table_at_cursor(&mut self) -> bool {
+        if self.is_collab_read_only() {
+            return false;
+        }
         let row = self.primary_head_point().row;
         let Some(ref md) = self.markdown else {
             return false;

@@ -9,8 +9,8 @@ use onetext_gpu::{
     GpuRenderer, ImageDraw, ImageInstance, QuadInstance, RenderLayer, Rgba, TextShaper, TextStyle,
 };
 use onetext_workspace::{
-    DockSlot, DocumentViewKind, FileIconKind, TAB_SPACES, Workspace, classify_file_icon,
-    format_file_size,
+    CollabConnectionStatus, DockSlot, DocumentViewKind, FileIconKind, PeerRole, TAB_SPACES,
+    Workspace, classify_file_icon, format_file_size,
 };
 
 use crate::icons::{VectorIcon, draw_icon};
@@ -48,7 +48,7 @@ pub fn render_top_tab_bar(
     let btn_y = 5.0;
     let btn_h = (tab_bar_h - 10.0).max(22.0);
 
-    // 1. Top-Left Brand App Menu Dropdown `[BrandMark ▾]` (Reference Image 2 style)
+    // 1. Top-Left Brand App Menu Dropdown `[BrandMark ▾]`
     let app_btn = Rect::new(6.0, btn_y, 42.0, btn_h);
     let app_menu_open = matches!(hud.overlay_menu, AppOverlayMenu::AppMenu { .. });
     let app_hov = app_btn.contains(hud.mouse_x, hud.mouse_y);
@@ -80,11 +80,12 @@ pub fn render_top_tab_bar(
     {
         chrome.images.push(ImageDraw {
             texture_id: brand_tex.texture_id,
-            instance: ImageInstance {
-                bounds: [app_btn.x + 5.0, logo_y, logo_sz, logo_sz],
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                params: [4.0, 1.0, 0.0, 0.0],
-            },
+            instance: ImageInstance::new(
+                [app_btn.x + 5.0, logo_y, logo_sz, logo_sz],
+                [0.0, 0.0, 1.0, 1.0],
+                4.0,
+                1.0,
+            ),
         });
     }
     draw_icon(
@@ -200,6 +201,105 @@ pub fn render_top_tab_bar(
     right_cursor_x = split_btn.x - 6.0;
 
     if ws.active_doc().is_some_and(|d| d.is_text_editable()) {
+        // M3 Real-Time Collaboration Status Pill (with crisp SDF status dot when active)
+        let (collab_label, collab_active, dot_hex) = match ws.active_doc().and_then(|d| d.collab.as_ref()) {
+            None => ("协作".to_string(), false, None),
+            Some(c) => {
+                let knocks = c.pending_knocks.len();
+                let knock_suffix = if knocks > 0 {
+                    format!(" · +{knocks}")
+                } else {
+                    String::new()
+                };
+                match &c.status {
+                    CollabConnectionStatus::Connected => {
+                        let role_sfx = if c.role == PeerRole::Viewer { " 只读" } else { "" };
+                        (
+                            format!("协作 · {}{role_sfx}{knock_suffix}", c.online_count()),
+                            true,
+                            Some(if knocks > 0 { 0xF87171 } else { 0x34D399 }),
+                        )
+                    }
+                    CollabConnectionStatus::WaitingApproval => {
+                        ("等待审批".to_string(), true, Some(0x38BDF8))
+                    }
+                    CollabConnectionStatus::Offline { pending_ops } => (
+                        format!("离线({pending_ops})"),
+                        true,
+                        Some(0xFBBF24),
+                    ),
+                    CollabConnectionStatus::Reconnecting { .. } => {
+                        ("重连中".to_string(), true, Some(0xFBBF24))
+                    }
+                    CollabConnectionStatus::Connecting => {
+                        ("连接中".to_string(), true, Some(0x38BDF8))
+                    }
+                    CollabConnectionStatus::Rejected(_) | CollabConnectionStatus::Closed(_) => {
+                        ("已断开".to_string(), true, Some(0xF87171))
+                    }
+                }
+            }
+        };
+        let pill_style = if collab_active { ui_bold_style } else { ui_style };
+        if let Some(dhex) = dot_hex {
+            let text_w =
+                shaper.x_offset_for_styled_byte(&collab_label, pill_style, collab_label.len(), TAB_SPACES);
+            let pw = (text_w + 30.0).ceil();
+            let px = right_cursor_x - pw;
+            let rect = Rect::new(px, btn_y, pw, btn_h);
+            let hov = rect.contains(hud.mouse_x, hud.mouse_y);
+            let bg = if hov {
+                Rgba::from_hex(dhex, 0.24)
+            } else {
+                Rgba::from_hex(dhex, 0.14)
+            };
+            let border = Rgba::from_hex(dhex, 0.55);
+            chrome.bg_quads.push(QuadInstance::rounded(
+                px, btn_y, pw, btn_h, 6.0, bg, 1.0, border,
+            ));
+            chrome.fg_quads.push(QuadInstance::rounded(
+                px + 8.0,
+                btn_y + (btn_h - 7.0) * 0.5,
+                7.0,
+                7.0,
+                3.5,
+                Rgba::from_hex(dhex, 1.0),
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+            shaper.shape_styled(
+                &collab_label,
+                pill_style,
+                px + 20.0,
+                btn_y,
+                btn_h,
+                px,
+                px + pw - 6.0,
+                TAB_SPACES,
+                theme.fg_primary,
+                &mut chrome.fg_mono_glyphs,
+                &mut chrome.color_glyphs,
+            );
+            out.hit_regions.push((rect, UiAction::OpenCollabModal));
+            right_cursor_x = px - 6.0;
+        } else {
+            right_cursor_x = draw_pill_button(
+                chrome,
+                shaper,
+                theme,
+                pill_style,
+                right_cursor_x,
+                btn_y,
+                btn_h,
+                &collab_label,
+                false,
+                hud.mouse_x,
+                hud.mouse_y,
+                UiAction::OpenCollabModal,
+                &mut out.hit_regions,
+            ) - 6.0;
+        }
+
         right_cursor_x = draw_pill_button(
             chrome,
             shaper,
@@ -479,9 +579,17 @@ pub fn render_bottom_status_bar(
                 } else {
                     String::new()
                 };
+                let collab_tag = doc.collab.as_ref().map_or_else(String::new, |c| {
+                    let e2ee = if c.e2ee_enabled { " · E2EE" } else { "" };
+                    let follow = c
+                        .follow_peer_id
+                        .and_then(|pid| c.remote_peers.get(&pid))
+                        .map_or_else(String::new, |p| format!(" · 跟随:{}", p.display_name));
+                    format!("  |  协作:{}{e2ee}{follow}", c.role.display_label())
+                });
                 let _ = write!(
                     hud_scratch,
-                    "|  {} [{}]  |  Ln {}, Col {}{}  |  {} lines  |  TTFF {:.1}ms  |  Frame {}us  |  Heap {:.1}MB{}",
+                    "|  {} [{}]  |  Ln {}, Col {}{}  |  {} lines  |  TTFF {:.1}ms  |  Frame {}us  |  Heap {:.1}MB{}{}",
                     doc.title,
                     doc.syntax.language().display_name(),
                     pt.row + 1,
@@ -491,6 +599,7 @@ pub fn render_bottom_status_bar(
                     hud.ttff_ms,
                     hud.last_frame_us,
                     hud.rss_mb,
+                    collab_tag,
                     notice_tag,
                 );
             }

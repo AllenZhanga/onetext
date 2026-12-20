@@ -1601,6 +1601,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "onetext-crdt"
+version = "0.2.0"
+dependencies = [
+ "getrandom",
+ "rustc-hash 2.1.5",
+ "serde",
+ "smallvec",
+]
+
+[[package]]
 name = "onetext-display-map"
 version = "0.2.0"
 dependencies = [
@@ -1637,6 +1647,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "onetext-relay"
+version = "0.2.0"
+dependencies = [
+ "getrandom",
+ "onetext-crdt",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "onetext-rope"
 version = "0.2.0"
 dependencies = [
@@ -1666,8 +1686,10 @@ dependencies = [
  "arboard",
  "memchr",
  "notify",
+ "onetext-crdt",
  "onetext-display-map",
  "onetext-markdown",
+ "onetext-relay",
  "onetext-rope",
  "onetext-syntax",
  "rustc-hash 2.1.5",
