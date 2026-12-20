@@ -16,10 +16,8 @@ STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 BIN_PATH="$ROOT_DIR/target/release/onetext"
-if [[ ! -x "$BIN_PATH" ]]; then
-  echo "==> Building OneText release binary..."
-  (cd "$ROOT_DIR" && cargo build --release)
-fi
+echo "==> Building OneText release binary..."
+(cd "$ROOT_DIR" && cargo build --release)
 
 mkdir -p "$DIST_DIR"
 
@@ -179,7 +177,7 @@ if command -v makepkg >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
   cat > "$PKG_WORK/PKGBUILD" << EOF
 pkgname=onetext
 pkgver=${VERSION}
-pkgrel=1
+pkgrel=2
 pkgdesc="Native Rust + wgpu 120Hz Code and Feishu-grade Markdown Editor"
 arch=('${ARCH}')
 url="https://github.com/AllenZhanga/onetext"

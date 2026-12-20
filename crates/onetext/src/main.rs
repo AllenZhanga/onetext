@@ -104,6 +104,7 @@ enum AppUserEvent {
     FallbackInAppFolderBrowser,
     SavePathPicked { doc_id: DocId, path: PathBuf },
     FallbackInAppSaveAs(DocId),
+    DialogCancelled,
 }
 
 struct BlockDragSession {
@@ -1137,7 +1138,14 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
             }
             AppUserEvent::FallbackInAppSaveAs(doc_id) => {
                 if let Some(ref mut ws) = self.workspace {
+                    ws.status_notice = None;
                     ws.prompt_save_as(doc_id);
+                }
+                self.note_user_activity();
+            }
+            AppUserEvent::DialogCancelled => {
+                if let Some(ref mut ws) = self.workspace {
+                    ws.status_notice = None;
                 }
                 self.note_user_activity();
             }
@@ -2300,9 +2308,16 @@ fn spawn_native_save_file_picker(
                             doc_id,
                             path: PathBuf::from(chosen),
                         });
+                    } else {
+                        let _ = proxy.send_event(AppUserEvent::DialogCancelled);
                     }
+                    return;
+                } else if output.status.code() == Some(1) {
+                    // Exit code 1 = user explicitly cancelled the dialog
+                    let _ = proxy.send_event(AppUserEvent::DialogCancelled);
+                    return;
                 }
-                return;
+                // Any other exit code (e.g. 255 GTK/display error) falls through to kdialog / in-app modal!
             }
 
             let mut kdialog_cmd = Command::new("kdialog");
@@ -2315,9 +2330,14 @@ fn spawn_native_save_file_picker(
                             doc_id,
                             path: PathBuf::from(chosen),
                         });
+                    } else {
+                        let _ = proxy.send_event(AppUserEvent::DialogCancelled);
                     }
+                    return;
+                } else if output.status.code() == Some(1) {
+                    let _ = proxy.send_event(AppUserEvent::DialogCancelled);
+                    return;
                 }
-                return;
             }
         }
 
