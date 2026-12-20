@@ -14,7 +14,7 @@ use onetext_relay::{
     CollabClientConfig, CollabClientEvent, CollabClientHandle, CollabConnectionStatus,
     CollabStartMode, DEFAULT_RELAY_PORT, DiscoveredLanRoom, EmbeddedRelayHandle,
     KnockRequestInfo, LanAdvertiser, LanBeacon, LanScanner, PeerRole, PresencePayload,
-    RelayServerConfig, RoomKey, RoomLink, WakeupCallback, detect_local_lan_ip,
+    RelayServerConfig, RoomKey, RoomLink, WakeupCallback, default_transport, detect_local_lan_ip,
     normalize_relay_addr,
 };
 use serde::{Deserialize, Serialize};
@@ -258,6 +258,7 @@ impl DocCollabSession {
             e2ee_key: e2ee_key.clone(),
             wal_dir,
             hydrate_from_zero: false,
+            transport: default_transport(),
             mode: CollabStartMode::HostNewRoom {
                 title: title.clone(),
                 require_approval: cfg.require_approval,
@@ -328,6 +329,7 @@ impl DocCollabSession {
             e2ee_key: e2ee_key.clone(),
             wal_dir,
             hydrate_from_zero: false,
+            transport: default_transport(),
             mode: CollabStartMode::HostNewRoom {
                 title: title.clone(),
                 require_approval: cfg.require_approval,
@@ -400,6 +402,7 @@ impl DocCollabSession {
             e2ee_key,
             wal_dir,
             hydrate_from_zero: true,
+            transport: default_transport(),
             mode: CollabStartMode::JoinRoom {
                 room_id: link.room_id.clone(),
                 token,

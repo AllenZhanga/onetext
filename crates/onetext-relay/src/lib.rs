@@ -6,6 +6,7 @@ mod crypto;
 mod lan_discovery;
 mod protocol;
 mod server;
+mod transport;
 mod wal;
 mod ws;
 
@@ -23,5 +24,8 @@ pub use protocol::{
     ServerMsg, WireOpEnvelope, normalize_relay_addr,
 };
 pub use server::{DEFAULT_RELAY_PORT, EmbeddedRelayHandle, RelayServerConfig};
+pub use transport::{
+    CollabTransport, PlainWsTransport, TransportReader, TransportWriter, default_transport,
+};
 pub use wal::{CollabWal, WalSnapshot};
 pub use ws::{WsFrame, WsReader, WsWriter, accept_ws, connect_ws};

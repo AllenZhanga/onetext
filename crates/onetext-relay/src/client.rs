@@ -17,8 +17,9 @@ use crate::crypto::{RoomKey, SealedBlob};
 use crate::protocol::{
     ClientMsg, KnockRequestInfo, PeerRole, PeerSummary, PresencePayload, ServerMsg, WireOpEnvelope,
 };
+use crate::transport::{CollabTransport, TransportReader, TransportWriter};
 use crate::wal::CollabWal;
-use crate::ws::{WsFrame, WsReader, WsWriter, connect_ws};
+use crate::ws::WsFrame;
 
 pub type WakeupCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -47,6 +48,7 @@ pub struct CollabClientConfig {
     /// `Hello` so the relay hydrates full room history `1..=N` (in-session reconnects still use
     /// the live `last_server_seq`).
     pub hydrate_from_zero: bool,
+    pub transport: Arc<dyn CollabTransport>,
     pub mode: CollabStartMode,
     pub wakeup: Option<WakeupCallback>,
 }
@@ -335,7 +337,7 @@ fn run_client_loop(
             }),
         );
 
-        let conn_res = connect_ws(&cfg.addr, "/ws", Duration::from_secs(5));
+        let conn_res = cfg.transport.connect(&cfg.addr, "/ws", Duration::from_secs(5));
         let (reader, mut writer) = match conn_res {
             Ok(pair) => pair,
             Err(err) => {
@@ -428,7 +430,7 @@ fn run_client_loop(
         let _ = reader.set_read_timeout(Some(Duration::from_millis(250)));
 
         let reader_join = thread::spawn(move || {
-            let mut r: WsReader = reader;
+            let mut r: Box<dyn TransportReader> = reader;
             while conn_alive_r.load(Ordering::Relaxed) {
                 match r.read_frame() {
                     Ok(WsFrame::Close) => {
@@ -941,13 +943,13 @@ fn run_client_loop(
     }
 }
 
-fn send_json(writer: &mut WsWriter, msg: &ClientMsg) -> std::io::Result<()> {
+fn send_json(writer: &mut Box<dyn TransportWriter>, msg: &ClientMsg) -> std::io::Result<()> {
     let json = serde_json::to_string(msg).map_err(std::io::Error::other)?;
     writer.send_text(&json)
 }
 
 fn flush_unsent(
-    writer_mutex: &Mutex<WsWriter>,
+    writer_mutex: &Mutex<Box<dyn TransportWriter>>,
     unsent_ops: &mut VecDeque<CrdtOp>,
     in_flight_ops: &mut VecDeque<CrdtOp>,
     room_id: &str,

@@ -6,7 +6,7 @@ use onetext_crdt::CrdtDoc;
 use onetext_relay::{
     ClientMsg, CollabClientConfig, CollabClientEvent, CollabClientHandle, CollabConnectionStatus,
     CollabStartMode, EmbeddedRelayHandle, PeerRole, RelayServerConfig, RoomKey, ServerMsg,
-    WireOpEnvelope, WsFrame, connect_ws,
+    WireOpEnvelope, WsFrame, connect_ws, default_transport,
 };
 
 fn wait_until<T, F: FnMut() -> Option<T>>(label: &str, timeout_ms: u64, mut f: F) -> T {
@@ -45,6 +45,7 @@ fn host_room(
         e2ee_key: key.clone(),
         wal_dir: None,
         hydrate_from_zero: false,
+        transport: default_transport(),
         mode: CollabStartMode::HostNewRoom {
             title: "会议记录.md".into(),
             require_approval,
@@ -92,6 +93,7 @@ fn e2e_two_clients_concurrent_e2ee_and_zero_plaintext_on_relay() {
         e2ee_key: Some(key),
         wal_dir: None,
         hydrate_from_zero: false,
+        transport: default_transport(),
         mode: CollabStartMode::JoinRoom {
             room_id: room_id.clone(),
             token: edit_tok,
@@ -220,6 +222,7 @@ fn e2e_knock_to_join_approval_and_e2ee_key_delivery() {
         e2ee_key: None,
         wal_dir: None,
         hydrate_from_zero: false,
+        transport: default_transport(),
         mode: CollabStartMode::JoinRoom {
             room_id,
             token: "lan-knock".into(),
@@ -286,6 +289,7 @@ fn e2e_offline_disconnect_and_reconnect_delta_sync() {
             e2ee_key: None,
             wal_dir: Some(wal_dir.clone()),
         hydrate_from_zero: false,
+        transport: default_transport(),
             mode: CollabStartMode::JoinRoom {
                 room_id: room_id.clone(),
                 token: edit_tok.clone(),
@@ -323,6 +327,7 @@ fn e2e_offline_disconnect_and_reconnect_delta_sync() {
         e2ee_key: None,
         wal_dir: Some(wal_dir.clone()),
         hydrate_from_zero: false,
+        transport: default_transport(),
         mode: CollabStartMode::JoinRoom {
             room_id,
             token: edit_tok,
@@ -367,6 +372,7 @@ fn e2e_token_rotation_and_kick_peer() {
         e2ee_key: None,
         wal_dir: None,
         hydrate_from_zero: false,
+        transport: default_transport(),
         mode: CollabStartMode::JoinRoom {
             room_id: room_id.clone(),
             token: old_edit_tok.clone(),
@@ -416,6 +422,7 @@ fn e2e_token_rotation_and_kick_peer() {
         e2ee_key: None,
         wal_dir: None,
         hydrate_from_zero: false,
+        transport: default_transport(),
         mode: CollabStartMode::JoinRoom {
             room_id,
             token: old_edit_tok,
@@ -460,6 +467,7 @@ fn e2e_fresh_guest_hydrates_even_with_existing_wal() {
         e2ee_key: None,
         wal_dir: Some(wal_dir.clone()),
         hydrate_from_zero: true,
+        transport: default_transport(),
         mode: CollabStartMode::JoinRoom {
             room_id,
             token: edit_tok,
@@ -501,6 +509,7 @@ fn e2e_wrong_or_missing_e2ee_key_is_rejected() {
         e2ee_key: None,
         wal_dir: None,
         hydrate_from_zero: true,
+        transport: default_transport(),
         mode: CollabStartMode::JoinRoom {
             room_id: room_id.clone(),
             token: edit_tok.clone(),
@@ -527,6 +536,7 @@ fn e2e_wrong_or_missing_e2ee_key_is_rejected() {
         e2ee_key: Some(wrong_key),
         wal_dir: None,
         hydrate_from_zero: true,
+        transport: default_transport(),
         mode: CollabStartMode::JoinRoom {
             room_id,
             token: edit_tok,
