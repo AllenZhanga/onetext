@@ -195,13 +195,13 @@ pub enum UiAction {
         pane_idx: usize,
         block_idx: usize,
     },
-    FocusTableCell {
-        pane_idx: usize,
-        byte_range: Range<usize>,
-    },
     TableAddRow(usize),
     TableAddCol(usize),
     TableFormat(usize),
+    ToggleMermaidSource {
+        pane_idx: usize,
+        start_row: u32,
+    },
     FormatInline(&'static str),
     FormatLink,
     ExecuteSlashCommand(usize),
@@ -220,6 +220,12 @@ pub struct PaneLayout {
     pub text_pad_left: f32,
     pub live_markdown: bool,
     pub is_text_editor: bool,
+    pub content_max_w: f32,
+    pub visible_content_w: f32,
+    pub h_scrollbar_track: Option<Rect>,
+    pub h_scrollbar_thumb: Option<Rect>,
+    pub v_scrollbar_track: Option<Rect>,
+    pub v_scrollbar_thumb: Option<Rect>,
 }
 
 #[derive(Clone, Debug, Default)]

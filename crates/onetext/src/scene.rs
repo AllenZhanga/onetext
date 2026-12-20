@@ -1,17 +1,13 @@
 use std::fmt::Write;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use onetext_display_map::{MarkdownViewMode, compute_line_wrap_ranges};
 use onetext_gpu::{
-    FontFamily, GpuRenderer, ImageDraw, ImageInstance, QuadInstance, RenderLayer, Rgba,
-    SceneBatch, TextShaper, TextStyle,
-};
-use onetext_markdown::{
-    InlineRun, InlineStyle, MdBlockKind, parse_inline_runs, quote_content_start_in_line,
+    FontFamily, GpuRenderer, QuadInstance, RenderLayer, Rgba, SceneBatch, TextShaper, TextStyle,
 };
 use onetext_rope::Point;
-use onetext_syntax::{HighlightSpan, LanguageId, highlight_snippet_lexical};
+use onetext_syntax::{HighlightSpan, LanguageId};
 use onetext_workspace::{TAB_SPACES, Workspace, WorkspaceModal};
 
 use crate::chrome::{render_bottom_status_bar, render_top_tab_bar};
@@ -19,12 +15,15 @@ use crate::docks::{
     ACTIVITY_BAR_W, render_activity_bar, render_activity_tooltip, render_bottom_dock,
     render_extensible_left_panel, render_right_dock,
 };
+use crate::markdown_render::{
+    measure_inline_run_px, render_live_markdown_cards, render_live_markdown_row,
+};
 use crate::menus::render_overlay_menus;
 use crate::modals::render_active_modal;
 use crate::sidebar::render_sidebar;
 use crate::theme::Theme;
 use crate::ui_types::{
-    ContextTarget, FrameUiOutput, PaneLayout, Rect, TelemetryHud, UiAction, draw_pill_button,
+    ContextTarget, FrameUiOutput, PaneLayout, Rect, TelemetryHud, UiAction,
 };
 use crate::viewer::render_special_document_view;
 
@@ -88,7 +87,6 @@ impl WorkspaceSceneBuilder {
         let accent = theme.accent;
         let fg_primary = theme.fg_primary;
         let fg_muted = theme.fg_secondary;
-        let fg_dim = theme.fg_muted;
 
         scene.clear_color = theme.bg_canvas;
 
@@ -209,14 +207,21 @@ impl WorkspaceSceneBuilder {
                 .doc(doc_id)
                 .is_some_and(|d| d.is_markdown() && md_mode == MarkdownViewMode::LiveBlock);
 
-            // Synchronize DisplayMap for this pane (`O(1)` when version/height/wrap unchanged)
+            // Synchronize DisplayMap for this pane (`O(1)` when version/height/wrap/mermaid unchanged)
+            let mut pane_visible_content_w = (pane_rect.w - 80.0).max(160.0);
+            let mut pane_content_max_w = pane_visible_content_w;
             {
                 let doc_info = ws.doc(doc_id).map(|d| {
                     let rev_row = (is_focused_pane && d.md_reveal_active_line_syntax)
                         .then(|| d.primary_head_point().row);
-                    (d.snapshot(), d.markdown.clone(), rev_row)
+                    (
+                        d.snapshot(),
+                        d.markdown.clone(),
+                        rev_row,
+                        d.md_expanded_mermaid_rows.clone(),
+                    )
                 });
-                if let Some((snap, md_opt, active_rev_row)) = doc_info {
+                if let Some((snap, md_opt, active_rev_row, expanded_mermaid)) = doc_info {
                     let digits_est = decimal_digits(snap.line_count()).max(3) as f32;
                     let gutter_est = if is_live_md {
                         (cell_w * 5.2).round().max(42.0)
@@ -228,26 +233,34 @@ impl WorkspaceSceneBuilder {
                     } else {
                         (cell_w * 1.2).round()
                     };
-                    let avail_text_px = (pane_rect.w - gutter_est - pad_est - 18.0).max(80.0);
+                    let avail_text_px = (pane_rect.w - gutter_est - pad_est - 18.0).max(160.0);
+                    pane_visible_content_w = avail_text_px;
                     let wrap_cols = ws
                         .soft_wrap
                         .then(|| ((avail_text_px / cell_w.max(4.0)).floor() as usize).max(16));
 
                     let pane = &mut ws.panes[pane_idx];
-                    if ws.soft_wrap {
-                        pane.scroll_x_px = 0.0;
-                    }
                     if is_live_md && let Some(ref md) = md_opt {
-                        pane.display_map.sync_markdown(
+                        pane.display_map.sync_markdown_rich(
                             snap.rope(),
                             md,
                             base_lh,
+                            base_metrics.font_size_px,
+                            cell_w,
+                            avail_text_px,
                             true,
                             wrap_cols,
                             TAB_SPACES,
                             active_rev_row,
+                            &expanded_mermaid,
                             snap.version(),
+                            |txt, st, fpx, bbold| measure_inline_run_px(shaper, txt, st, fpx, bbold),
                         );
+                        pane_content_max_w = pane.display_map.max_content_width_px().max(avail_text_px);
+                        if !ws.soft_wrap {
+                            pane_content_max_w = pane_content_max_w
+                                .max((snap.rope().max_line_bytes() as f32 + 8.0) * cell_w);
+                        }
                     } else {
                         pane.display_map.sync_code_or_raw(
                             snap.rope(),
@@ -256,7 +269,14 @@ impl WorkspaceSceneBuilder {
                             TAB_SPACES,
                             snap.version(),
                         );
+                        pane_content_max_w = if ws.soft_wrap {
+                            avail_text_px
+                        } else {
+                            ((snap.rope().max_line_bytes() as f32 + 8.0) * cell_w).max(avail_text_px)
+                        };
                     }
+                    let max_sx = (pane_content_max_w - avail_text_px).max(0.0);
+                    pane.scroll_x_px = pane.scroll_x_px.clamp(0.0, max_sx);
                 }
             }
 
@@ -302,6 +322,12 @@ impl WorkspaceSceneBuilder {
                     text_pad_left: 0.0,
                     live_markdown: false,
                     is_text_editor: false,
+                    content_max_w: pane_rect.w,
+                    visible_content_w: pane_rect.w,
+                    h_scrollbar_track: None,
+                    h_scrollbar_thumb: None,
+                    v_scrollbar_track: None,
+                    v_scrollbar_thumb: None,
                 });
                 let term_env_clone = ws.terminal.env.clone();
                 render_special_document_view(
@@ -326,6 +352,7 @@ impl WorkspaceSceneBuilder {
                 continue;
             }
 
+            let soft_wrap = ws.soft_wrap;
             let Some(doc) = ws.doc_mut(doc_id) else {
                 continue;
             };
@@ -344,6 +371,7 @@ impl WorkspaceSceneBuilder {
                 (cell_w * 1.2).round()
             };
 
+            let pane_out_idx = out.panes.len();
             out.panes.push(PaneLayout {
                 pane_idx,
                 rect: pane_rect,
@@ -351,6 +379,12 @@ impl WorkspaceSceneBuilder {
                 text_pad_left,
                 live_markdown: is_live_md,
                 is_text_editor: true,
+                content_max_w: pane_content_max_w,
+                visible_content_w: pane_visible_content_w,
+                h_scrollbar_track: None,
+                h_scrollbar_thumb: None,
+                v_scrollbar_track: None,
+                v_scrollbar_thumb: None,
             });
             out.context_regions
                 .push((pane_rect, ContextTarget::EditorPane { pane_idx }));
@@ -399,6 +433,7 @@ impl WorkspaceSceneBuilder {
             let selections_snapshot = doc.selections.clone();
             let md_doc_opt = doc.markdown.clone();
             let reveal_active_syntax = doc.md_reveal_active_line_syntax;
+            let expanded_mermaid = doc.md_expanded_mermaid_rows.clone();
             let doc_dir = doc
                 .file_path
                 .as_ref()
@@ -406,250 +441,40 @@ impl WorkspaceSceneBuilder {
                 .or_else(|| ws_root_dir.clone());
             let ime_preedit = doc.ime_preedit.clone();
 
-            let text_origin_x = pane_rect.x + gutter_w + text_pad_left - scroll_x;
+            let text_origin_x = if is_live_md && soft_wrap {
+                pane_rect.x + gutter_w + text_pad_left
+            } else {
+                pane_rect.x + gutter_w + text_pad_left - scroll_x
+            };
 
-            // Pre-render multi-row Markdown block cards (Callout backgrounds & Fenced Code cards)
+            // Pre-render multi-row Markdown block cards (Callouts, Fenced Code, Mermaid Diagrams, Math, Frontmatter, Tables)
             if is_live_md && let Some(ref md) = md_doc_opt {
-                let mut seen_block = None;
-                for r in first_row..end_row {
-                    let Some(block) = md.block_at_row(r) else {
-                        continue;
-                    };
-                    if seen_block == Some(block.index) {
-                        continue;
-                    }
-                    seen_block = Some(block.index);
-
-                    let top_m = dm.row_metrics(block.row_range.start);
-                    let last_m = dm.row_metrics(block.row_range.end.saturating_sub(1));
-                    let card_y = pane_rect.y + (top_m.top_y_px - scroll_y) as f32 + 2.0;
-                    let card_h = ((last_m.top_y_px + last_m.height_px as f64) - top_m.top_y_px)
-                        as f32
-                        - 4.0;
-                    let card_x = pane_rect.x + gutter_w + 4.0;
-                    let card_w = (pane_rect.w - gutter_w - 22.0).max(40.0);
-
-                    // Hover Block Gutter Handles (`+` and `⋮⋮`)
-                    if pane_rect.contains(hud.mouse_x, hud.mouse_y)
-                        && hud.mouse_y >= card_y - 2.0
-                        && hud.mouse_y <= card_y + card_h + 4.0
-                        && !matches!(block.kind, MdBlockKind::Blank)
-                    {
-                        let plus_r = Rect::new(pane_rect.x + 4.0, card_y + 1.0, 18.0, 20.0);
-                        let drag_r = Rect::new(pane_rect.x + 23.0, card_y + 1.0, 18.0, 20.0);
-                        let ph = plus_r.contains(hud.mouse_x, hud.mouse_y);
-                        let dh = drag_r.contains(hud.mouse_x, hud.mouse_y);
-
-                        // `+` Insert Handle + Crisp 6-Dot GPU Vector Drag Grip (never shows `?`!)
-                        if ph {
-                            pane_layer.bg_quads.push(QuadInstance::rounded(
-                                plus_r.x,
-                                plus_r.y,
-                                plus_r.w,
-                                plus_r.h,
-                                4.0,
-                                Rgba::from_hex(0x232B3E, 1.0),
-                                0.0,
-                                Rgba::TRANSPARENT,
-                            ));
-                        }
-                        shaper.shape_styled(
-                            "+",
-                            ui_bold_style,
-                            plus_r.x + 4.0,
-                            plus_r.y,
-                            plus_r.h,
-                            pane_rect.x,
-                            pane_rect.x + gutter_w,
-                            TAB_SPACES,
-                            if ph { accent } else { fg_dim },
-                            &mut pane_layer.mono_glyphs,
-                            &mut pane_layer.color_glyphs,
-                        );
-
-                        if dh {
-                            pane_layer.bg_quads.push(QuadInstance::rounded(
-                                drag_r.x,
-                                drag_r.y,
-                                drag_r.w,
-                                drag_r.h,
-                                4.0,
-                                Rgba::from_hex(0x232B3E, 1.0),
-                                0.0,
-                                Rgba::TRANSPARENT,
-                            ));
-                        }
-                        let dot_col = if dh { accent } else { fg_dim };
-                        for col_i in 0..2 {
-                            for row_i in 0..3 {
-                                let dx = (drag_r.x + 5.5 + (col_i as f32) * 4.5).round();
-                                let dy = (drag_r.y + 4.5 + (row_i as f32) * 4.5).round();
-                                pane_layer.fg_quads.push(QuadInstance::rounded(
-                                    dx,
-                                    dy,
-                                    2.4,
-                                    2.4,
-                                    1.2,
-                                    dot_col,
-                                    0.0,
-                                    Rgba::TRANSPARENT,
-                                ));
-                            }
-                        }
-                        out.hit_regions.push((
-                            plus_r,
-                            UiAction::InsertBlockBelow {
-                                pane_idx,
-                                after_row: block.row_range.end.saturating_sub(1),
-                            },
-                        ));
-                        out.hit_regions.push((
-                            drag_r,
-                            UiAction::StartBlockDrag {
-                                pane_idx,
-                                block_idx: block.index,
-                            },
-                        ));
-                    }
-
-                    match &block.kind {
-                        MdBlockKind::Callout { kind, .. } => {
-                            let bg = Rgba::from_hex(kind.bg_hex(), 0.92);
-                            let ac = Rgba::from_hex(kind.accent_hex(), 1.0);
-                            pane_layer.bg_quads.push(QuadInstance::rounded(
-                                card_x,
-                                card_y,
-                                card_w,
-                                card_h.max(18.0),
-                                7.0,
-                                bg,
-                                1.0,
-                                Rgba::from_hex(kind.accent_hex(), 0.30),
-                            ));
-                            pane_layer.bg_quads.push(QuadInstance::rounded(
-                                card_x,
-                                card_y + 2.0,
-                                4.0,
-                                (card_h - 4.0).max(12.0),
-                                2.0,
-                                ac,
-                                0.0,
-                                Rgba::TRANSPARENT,
-                            ));
-                        }
-                        MdBlockKind::CodeFence {
-                            language_tag,
-                            language_id,
-                            ..
-                        } => {
-                            pane_layer.bg_quads.push(QuadInstance::rounded(
-                                card_x,
-                                card_y,
-                                card_w,
-                                card_h.max(22.0),
-                                7.0,
-                                Rgba::from_hex(0x131722, 1.0),
-                                1.0,
-                                Rgba::from_hex(0x262E42, 1.0),
-                            ));
-                            let badge = if language_tag.is_empty() {
-                                language_id.display_name()
-                            } else {
-                                language_tag.as_str()
-                            };
-                            let bw = shaper.x_offset_for_styled_byte(
-                                badge,
-                                ui_style,
-                                badge.len(),
-                                TAB_SPACES,
-                            );
-                            shaper.shape_styled(
-                                badge,
-                                ui_bold_style,
-                                card_x + card_w - bw - 14.0,
-                                card_y + 2.0,
-                                top_m.height_px,
-                                card_x,
-                                card_x + card_w,
-                                TAB_SPACES,
-                                accent,
-                                &mut pane_layer.mono_glyphs,
-                                &mut pane_layer.color_glyphs,
-                            );
-                        }
-                        MdBlockKind::BlockQuote => {
-                            pane_layer.bg_quads.push(QuadInstance::rounded(
-                                card_x + 2.0,
-                                card_y + 2.0,
-                                3.5,
-                                (card_h - 4.0).max(12.0),
-                                1.5,
-                                Rgba::from_hex(0x475569, 1.0),
-                                0.0,
-                                Rgba::TRANSPARENT,
-                            ));
-                        }
-                        MdBlockKind::Table(_) => {
-                            // Floating mini table action pills on active/hovered table!
-                            let hovered_tbl = hud.mouse_y >= card_y - 6.0
-                                && hud.mouse_y <= card_y + card_h + 6.0
-                                && pane_rect.contains(hud.mouse_x, hud.mouse_y);
-                            let cursor_in_tbl = block.row_range.contains(&primary_pt.row);
-                            if hovered_tbl || cursor_in_tbl {
-                                let mut tx = card_x + card_w;
-                                tx = draw_pill_button(
-                                    pane_layer,
-                                    shaper,
-                                    &theme,
-                                    ui_style,
-                                    tx,
-                                    (card_y - 22.0).max(pane_rect.y + 2.0),
-                                    20.0,
-                                    "对齐",
-                                    false,
-                                    hud.mouse_x,
-                                    hud.mouse_y,
-                                    UiAction::TableFormat(pane_idx),
-                                    &mut out.hit_regions,
-                                ) - 4.0;
-                                tx = draw_pill_button(
-                                    pane_layer,
-                                    shaper,
-                                    &theme,
-                                    ui_style,
-                                    tx,
-                                    (card_y - 22.0).max(pane_rect.y + 2.0),
-                                    20.0,
-                                    "+列",
-                                    false,
-                                    hud.mouse_x,
-                                    hud.mouse_y,
-                                    UiAction::TableAddCol(pane_idx),
-                                    &mut out.hit_regions,
-                                ) - 4.0;
-                                let _ = draw_pill_button(
-                                    pane_layer,
-                                    shaper,
-                                    &theme,
-                                    ui_style,
-                                    tx,
-                                    (card_y - 22.0).max(pane_rect.y + 2.0),
-                                    20.0,
-                                    "+行",
-                                    false,
-                                    hud.mouse_x,
-                                    hud.mouse_y,
-                                    UiAction::TableAddRow(pane_idx),
-                                    &mut out.hit_regions,
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                render_live_markdown_cards(
+                    first_row,
+                    end_row,
+                    pane_idx,
+                    pane_rect,
+                    gutter_w,
+                    scroll_y,
+                    scroll_x,
+                    base_metrics.font_size_px,
+                    primary_pt.row,
+                    &dm,
+                    md,
+                    &snap,
+                    &expanded_mermaid,
+                    &theme,
+                    ui_style,
+                    ui_bold_style,
+                    &hud,
+                    shaper,
+                    pane_layer,
+                    &mut out,
+                );
             }
 
             // Render visible rows
+            let mut table_width_cache: Option<(u32, Vec<f32>, f32)> = None;
             for row in first_row..end_row {
                 let rm = dm.row_metrics(row);
                 if rm.collapsed && rm.height_px <= 1.0 {
@@ -667,16 +492,18 @@ impl WorkspaceSceneBuilder {
                 snap.write_slice(line_byte_range.clone(), &mut self.line_scratch);
 
                 if is_live_md && let Some(ref md) = md_doc_opt {
-                    self.render_live_markdown_row(
+                    render_live_markdown_row(
                         row,
                         line_y,
                         line_h,
+                        &self.line_scratch,
                         &rm,
                         &line_byte_range,
                         pane_idx,
                         pane_rect,
                         gutter_w,
                         text_origin_x,
+                        scroll_x,
                         base_metrics.font_size_px,
                         cell_w,
                         is_focused_pane,
@@ -685,13 +512,19 @@ impl WorkspaceSceneBuilder {
                         &selections_snapshot,
                         &snap,
                         md,
+                        &expanded_mermaid,
                         doc_dir.as_deref(),
+                        &theme,
                         &hud,
                         renderer,
                         shaper,
                         pane_layer,
                         &mut out,
                         &mut floating_format_anchor,
+                        &mut self.fence_spans_scratch,
+                        &mut self.wrap_scratch,
+                        &mut table_width_cache,
+                        shape_code_line_with_highlights,
                     );
                     continue;
                 }
@@ -940,24 +773,49 @@ impl WorkspaceSceneBuilder {
                 }
             }
 
-            // Scrollbar thumb for this pane
+            // Vertical & Horizontal Scrollbars for this pane (both draggable!)
             let total_content_h = dm.total_height_px();
+            let has_h_scroll = pane_content_max_w > pane_visible_content_w + 2.0;
+            let v_track_h = (pane_rect.h - if has_h_scroll { 10.0 } else { 0.0 }).max(24.0);
             if total_content_h > pane_rect.h as f64 {
-                let ratio = (pane_rect.h as f64 / total_content_h).clamp(0.02, 1.0);
-                let thumb_h = ((pane_rect.h as f64) * ratio).max(24.0) as f32;
+                let track = Rect::new(pane_rect.x + pane_rect.w - 9.0, pane_rect.y + 2.0, 7.0, v_track_h - 4.0);
+                let ratio = (pane_rect.h as f64 / total_content_h).clamp(0.03, 1.0);
+                let thumb_h = ((track.h as f64) * ratio).max(24.0) as f32;
                 let max_sc = (total_content_h - (pane_rect.h as f64) * 0.5).max(1.0);
                 let prog = (scroll_y / max_sc).clamp(0.0, 1.0) as f32;
-                let thumb_y = pane_rect.y + prog * (pane_rect.h - thumb_h).max(0.0);
+                let thumb_y = track.y + prog * (track.h - thumb_h).max(0.0);
+                let thumb = Rect::new(track.x + 1.0, thumb_y, 5.0, thumb_h);
+                let hov = track.contains(hud.mouse_x, hud.mouse_y);
                 pane_layer.fg_quads.push(QuadInstance::rounded(
-                    pane_rect.x + pane_rect.w - 7.0,
-                    thumb_y,
-                    5.0,
-                    thumb_h,
-                    2.5,
-                    Rgba::from_hex(0x3B4358, 0.65),
-                    0.0,
-                    Rgba::TRANSPARENT,
+                    thumb.x, thumb.y, thumb.w, thumb.h, 2.5,
+                    if hov { Rgba::from_hex(0x64748B, 0.90) } else { Rgba::from_hex(0x3B4358, 0.65) },
+                    0.0, Rgba::TRANSPARENT,
                 ));
+                out.panes[pane_out_idx].v_scrollbar_track = Some(track);
+                out.panes[pane_out_idx].v_scrollbar_thumb = Some(thumb);
+            }
+            if has_h_scroll {
+                let track_x = pane_rect.x + gutter_w + 4.0;
+                let track_w = (pane_rect.w - gutter_w - 16.0).max(40.0);
+                let track = Rect::new(track_x, pane_rect.y + pane_rect.h - 9.0, track_w, 7.0);
+                let ratio = (pane_visible_content_w / pane_content_max_w).clamp(0.05, 1.0);
+                let thumb_w = (track.w * ratio).max(28.0);
+                let max_sx = (pane_content_max_w - pane_visible_content_w).max(1.0);
+                let prog = (scroll_x / max_sx).clamp(0.0, 1.0);
+                let thumb_x = track.x + prog * (track.w - thumb_w).max(0.0);
+                let thumb = Rect::new(thumb_x, track.y + 1.0, thumb_w, 5.0);
+                let hov = track.contains(hud.mouse_x, hud.mouse_y);
+                pane_layer.fg_quads.push(QuadInstance::rounded(
+                    track.x, track.y, track.w, track.h, 3.0,
+                    Rgba::from_hex(0x161B28, 0.65), 0.0, Rgba::TRANSPARENT,
+                ));
+                pane_layer.fg_quads.push(QuadInstance::rounded(
+                    thumb.x, thumb.y, thumb.w, thumb.h, 2.5,
+                    if hov { accent } else { Rgba::from_hex(0x475569, 0.85) },
+                    0.0, Rgba::TRANSPARENT,
+                ));
+                out.panes[pane_out_idx].h_scrollbar_track = Some(track);
+                out.panes[pane_out_idx].h_scrollbar_thumb = Some(thumb);
             }
         }
 
@@ -1223,821 +1081,6 @@ impl WorkspaceSceneBuilder {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_live_markdown_row(
-        &mut self,
-        row: u32,
-        line_y: f32,
-        line_h: f32,
-        rm: &onetext_display_map::ProjectedRowMetrics,
-        line_byte_range: &Range<usize>,
-        pane_idx: usize,
-        pane_rect: Rect,
-        gutter_w: f32,
-        base_origin_x: f32,
-        base_font_px: f32,
-        cell_w: f32,
-        is_focused_pane: bool,
-        is_active_row: bool,
-        reveal_raw: bool,
-        selections: &[onetext_workspace::Selection],
-        snap: &onetext_rope::BufferSnapshot,
-        md: &onetext_markdown::MarkdownDocument,
-        doc_dir: Option<&Path>,
-        hud: &TelemetryHud,
-        renderer: &mut GpuRenderer,
-        shaper: &mut TextShaper,
-        layer: &mut RenderLayer,
-        out: &mut FrameUiOutput,
-        floating_format_anchor: &mut Option<(f32, f32)>,
-    ) {
-        let Some(block) = md.block_at_row(row) else {
-            return;
-        };
-
-        let accent = Rgba::from_hex(0x38BDF8, 1.0);
-        let fg_text = Rgba::from_hex(0xE2E8F0, 1.0);
-        let clip_min = pane_rect.x + gutter_w;
-        let clip_max = pane_rect.x + pane_rect.w - 12.0;
-
-        // Special Block 1: Horizontal Rule (`---`)
-        if matches!(block.kind, MdBlockKind::HorizontalRule) && !reveal_raw {
-            layer.bg_quads.push(QuadInstance::solid(
-                clip_min + 4.0,
-                line_y + line_h * 0.5,
-                (clip_max - clip_min - 12.0).max(20.0),
-                1.5,
-                Rgba::from_hex(0x2D3748, 1.0),
-            ));
-            if is_active_row {
-                out.active_cursor_screen = (base_origin_x, line_y, line_h);
-            }
-            return;
-        }
-
-        // Special Block 2: Standalone Embedded Image (`![alt](url)`)
-        if let MdBlockKind::Image { ref alt, ref url } = block.kind
-            && !reveal_raw
-        {
-            let resolved = resolve_image_path(doc_dir, url);
-            let card_x = clip_min + 6.0;
-            let max_w = (clip_max - card_x - 16.0).clamp(80.0, 560.0);
-            let max_h = (line_h - 16.0).max(40.0);
-
-            if let Some(ref p) = resolved
-                && let Some(img_handle) = renderer.ensure_image_loaded(p)
-            {
-                let scale = (max_w / img_handle.width as f32)
-                    .min(max_h / img_handle.height as f32)
-                    .min(1.0);
-                let draw_w = (img_handle.width as f32 * scale).round();
-                let draw_h = (img_handle.height as f32 * scale).round();
-                let iy = line_y + (line_h - draw_h) * 0.5;
-                layer.images.push(ImageDraw {
-                    texture_id: img_handle.texture_id,
-                    instance: ImageInstance {
-                        bounds: [card_x, iy, draw_w, draw_h],
-                        uv_rect: [0.0, 0.0, 1.0, 1.0],
-                        params: [8.0, 1.0, 0.0, 0.0],
-                    },
-                });
-            } else {
-                layer.bg_quads.push(QuadInstance::rounded(
-                    card_x,
-                    line_y + 8.0,
-                    max_w,
-                    max_h,
-                    8.0,
-                    Rgba::from_hex(0x161B28, 1.0),
-                    1.0,
-                    Rgba::from_hex(0x2A344A, 1.0),
-                ));
-                let label = format!("[图片] {alt} ({url})");
-                shaper.shape_styled(
-                    &label,
-                    TextStyle::sans(base_font_px * 0.95, false, false),
-                    card_x + 16.0,
-                    line_y + 8.0,
-                    max_h,
-                    card_x,
-                    card_x + max_w - 8.0,
-                    TAB_SPACES,
-                    Rgba::from_hex(0x94A3B8, 1.0),
-                    &mut layer.mono_glyphs,
-                    &mut layer.color_glyphs,
-                );
-            }
-            if is_active_row {
-                out.active_cursor_screen = (card_x, line_y, line_h);
-            }
-            return;
-        }
-
-        // Special Block 3: Fenced Code Block (` ```rust ... ``` `) with Language Injection Highlighting!
-        if let MdBlockKind::CodeFence {
-            language_id,
-            closed,
-            ..
-        } = block.kind
-        {
-            let card_text_x = clip_min + 18.0 - (pane_rect.x + gutter_w + cell_w * 1.5 - base_origin_x);
-            if row == block.row_range.start && !reveal_raw {
-                // Header row already shows language badge on the card; show cursor if active
-                if is_active_row {
-                    out.active_cursor_screen = (card_text_x, line_y, line_h);
-                    if hud.cursor_visible {
-                        layer.fg_quads.push(QuadInstance::solid(
-                            card_text_x,
-                            line_y + 4.0,
-                            2.0,
-                            line_h - 8.0,
-                            accent,
-                        ));
-                    }
-                }
-                return;
-            }
-            if closed && row + 1 == block.row_range.end && !reveal_raw {
-                return;
-            }
-
-            let code_style = TextStyle::mono((base_font_px * 0.94).round());
-            let fence_unit_h = rm.unit_line_height_px.max(1.0);
-            self.fence_spans_scratch.clear();
-            highlight_snippet_lexical(
-                language_id,
-                &self.line_scratch,
-                line_byte_range.start,
-                &mut self.fence_spans_scratch,
-            );
-            if rm.wrapped_lines > 1 && rm.wrap_max_cols > 0 {
-                compute_line_wrap_ranges(
-                    &self.line_scratch,
-                    0,
-                    rm.wrap_max_cols as usize,
-                    TAB_SPACES,
-                    &mut self.wrap_scratch,
-                );
-            } else {
-                self.wrap_scratch.clear();
-                self.wrap_scratch.push(0..self.line_scratch.len());
-            }
-            let f_seg_count = self.wrap_scratch.len();
-            for seg_i in 0..f_seg_count {
-                let seg_r = self.wrap_scratch[seg_i].clone();
-                let sub_y = line_y + (seg_i as f32) * fence_unit_h;
-                let seg_str = &self.line_scratch[seg_r.clone()];
-                let seg_abs = line_byte_range.start + seg_r.start;
-                shape_code_line_with_highlights(
-                    seg_str,
-                    seg_abs,
-                    &self.fence_spans_scratch,
-                    code_style,
-                    card_text_x,
-                    sub_y,
-                    fence_unit_h,
-                    clip_min + 8.0,
-                    clip_max - 8.0,
-                    shaper,
-                    layer,
-                );
-                self.draw_mono_selections_and_carets_on_subline(
-                    row,
-                    sub_y,
-                    fence_unit_h,
-                    line_byte_range,
-                    &seg_r,
-                    seg_i + 1 == f_seg_count,
-                    card_text_x,
-                    clip_min + 6.0,
-                    clip_max,
-                    code_style,
-                    is_focused_pane,
-                    selections,
-                    snap,
-                    hud.cursor_visible,
-                    shaper,
-                    layer,
-                    out,
-                    floating_format_anchor,
-                );
-            }
-            return;
-        }
-
-        // Special Block 4: Visual GFM Table Row (`| A | B |`)
-        if let MdBlockKind::Table(ref tbl) = block.kind
-            && !reveal_raw
-            && let Some((logical_r, (_, cells))) = tbl
-                .rows
-                .iter()
-                .enumerate()
-                .find(|(_, (br, _))| *br == row)
-        {
-            let is_header = logical_r == 0;
-            let mut cell_x = clip_min + 6.0;
-            let cell_style = TextStyle::sans(base_font_px, is_header, false);
-
-            for (ci, cell) in cells.iter().enumerate() {
-                let col_chars = tbl.col_display_widths.get(ci).copied().unwrap_or(6);
-                let col_w = ((col_chars as f32) * cell_w + 28.0).clamp(84.0, 320.0);
-                if cell_x >= clip_max {
-                    break;
-                }
-                let cell_rect = Rect::new(cell_x, line_y, col_w, line_h);
-                let head_off = selections
-                    .first()
-                    .map_or(0, |s| snap.resolve_anchor(&s.head));
-                let cell_focused = is_focused_pane
-                    && head_off >= cell.raw_slot_byte_range.start
-                    && head_off <= cell.raw_slot_byte_range.end;
-
-                layer.bg_quads.push(QuadInstance::rounded(
-                    cell_rect.x,
-                    cell_rect.y,
-                    cell_rect.w,
-                    cell_rect.h,
-                    0.0,
-                    if cell_focused {
-                        Rgba::from_hex(0x1E293B, 0.95)
-                    } else if is_header {
-                        Rgba::from_hex(0x161C2A, 1.0)
-                    } else {
-                        Rgba::from_hex(0x111520, 0.75)
-                    },
-                    1.0,
-                    if cell_focused {
-                        accent
-                    } else {
-                        Rgba::from_hex(0x283147, 1.0)
-                    },
-                ));
-
-                shaper.shape_styled(
-                    &cell.text,
-                    cell_style,
-                    cell_rect.x + 12.0,
-                    cell_rect.y,
-                    cell_rect.h,
-                    cell_rect.x + 4.0,
-                    (cell_rect.x + cell_rect.w - 6.0).min(clip_max),
-                    TAB_SPACES,
-                    if is_header {
-                        Rgba::from_hex(0xF8FAFC, 1.0)
-                    } else {
-                        fg_text
-                    },
-                    &mut layer.mono_glyphs,
-                    &mut layer.color_glyphs,
-                );
-
-                if cell_focused {
-                    let local_in_cell = head_off
-                        .saturating_sub(cell.content_byte_range.start)
-                        .min(cell.text.len());
-                    let cx = cell_rect.x
-                        + 12.0
-                        + shaper.x_offset_for_styled_byte(
-                            &cell.text,
-                            cell_style,
-                            local_in_cell,
-                            TAB_SPACES,
-                        );
-                    let caret_h = (base_font_px * 1.32)
-                        .round()
-                        .clamp(16.0, (line_h - 4.0).max(16.0));
-                    let caret_y = (line_y + (line_h - caret_h) * 0.5).round();
-                    out.active_cursor_screen = (cx, caret_y, caret_h);
-                    if hud.cursor_visible {
-                        layer.fg_quads.push(QuadInstance::rounded(
-                            cx.round(),
-                            caret_y,
-                            2.0,
-                            caret_h,
-                            1.0,
-                            accent,
-                            0.0,
-                            Rgba::TRANSPARENT,
-                        ));
-                    }
-                }
-
-                out.hit_regions.push((
-                    cell_rect,
-                    UiAction::FocusTableCell {
-                        pane_idx,
-                        byte_range: cell.content_byte_range.clone(),
-                    },
-                ));
-                cell_x += col_w;
-            }
-            return;
-        }
-
-        // ====================================================================
-        // Rich Block & Inline Projection (Headings, Tasks, Lists, Callouts, Paragraphs)
-        // Supports Multi-Subline Soft Wrapping with Hanging Indent!
-        // ====================================================================
-        let unit_h = rm.unit_line_height_px.max(1.0);
-        let mut content_start_in_line = 0usize;
-        let mut pen_x = base_origin_x;
-        let row_font_px = (base_font_px * rm.font_scale).round();
-        let base_row_style = TextStyle::sans(row_font_px, rm.bold, false);
-        let mut text_tint = fg_text;
-
-        match &block.kind {
-            MdBlockKind::Heading {
-                level,
-                content_byte_offset,
-            } => {
-                if !reveal_raw {
-                    content_start_in_line =
-                        content_byte_offset.saturating_sub(line_byte_range.start);
-                }
-                text_tint = Rgba::from_hex(0xF8FAFC, 1.0);
-                if *level <= 2 {
-                    layer.bg_quads.push(QuadInstance::solid(
-                        clip_min + 4.0,
-                        line_y + line_h - 2.0,
-                        (clip_max - clip_min - 16.0).max(20.0),
-                        1.0,
-                        Rgba::from_hex(0x1E2638, 1.0),
-                    ));
-                }
-            }
-            MdBlockKind::TaskItem {
-                indent_cols,
-                checked,
-                content_byte_offset,
-                ..
-            } => {
-                pen_x += (*indent_cols as f32) * cell_w;
-                if !reveal_raw {
-                    content_start_in_line =
-                        content_byte_offset.saturating_sub(line_byte_range.start);
-                    let box_sz = (base_font_px * 1.05).round().clamp(14.0, 22.0);
-                    let box_y = line_y + (unit_h - box_sz) * 0.5;
-                    let cb_rect = Rect::new(pen_x, box_y, box_sz, box_sz);
-                    layer.bg_quads.push(QuadInstance::rounded(
-                        cb_rect.x,
-                        cb_rect.y,
-                        cb_rect.w,
-                        cb_rect.h,
-                        4.0,
-                        if *checked {
-                            accent
-                        } else {
-                            Rgba::from_hex(0x182030, 1.0)
-                        },
-                        1.5,
-                        if *checked {
-                            accent
-                        } else {
-                            Rgba::from_hex(0x475569, 1.0)
-                        },
-                    ));
-                    if *checked {
-                        let ck_col = Rgba::from_hex(0x0B0F17, 1.0);
-                        let bx = cb_rect.x;
-                        let by = cb_rect.y;
-                        for (dx, dy, w, h) in [
-                            (3.2, 8.2, 2.2, 2.2),
-                            (4.8, 9.8, 2.2, 2.2),
-                            (6.6, 8.0, 2.2, 2.2),
-                            (8.4, 6.2, 2.2, 2.2),
-                            (10.2, 4.4, 2.2, 2.2),
-                        ] {
-                            layer.fg_quads.push(QuadInstance::rounded(
-                                bx + dx,
-                                by + dy,
-                                w,
-                                h,
-                                0.9,
-                                ck_col,
-                                0.0,
-                                Rgba::TRANSPARENT,
-                            ));
-                        }
-                        text_tint = Rgba::from_hex(0x64748B, 1.0);
-                    }
-                    out.hit_regions
-                        .push((cb_rect, UiAction::ToggleCheckbox { pane_idx, row }));
-                    pen_x += box_sz + 9.0;
-                }
-            }
-            MdBlockKind::BulletItem {
-                indent_cols,
-                content_byte_offset,
-            } => {
-                pen_x += (*indent_cols as f32) * cell_w;
-                if !reveal_raw {
-                    content_start_in_line =
-                        content_byte_offset.saturating_sub(line_byte_range.start);
-                    let dot_sz = 5.5;
-                    layer.bg_quads.push(QuadInstance::rounded(
-                        pen_x + 4.0,
-                        line_y + (unit_h - dot_sz) * 0.5,
-                        dot_sz,
-                        dot_sz,
-                        3.0,
-                        accent,
-                        0.0,
-                        Rgba::TRANSPARENT,
-                    ));
-                    pen_x += 18.0;
-                }
-            }
-            MdBlockKind::OrderedItem {
-                indent_cols,
-                ordinal,
-                content_byte_offset,
-            } => {
-                pen_x += (*indent_cols as f32) * cell_w;
-                if !reveal_raw {
-                    content_start_in_line =
-                        content_byte_offset.saturating_sub(line_byte_range.start);
-                    let marker = format!("{ordinal}. ");
-                    pen_x = shaper.shape_styled(
-                        &marker,
-                        TextStyle::sans(row_font_px, true, false),
-                        pen_x,
-                        line_y,
-                        unit_h,
-                        clip_min,
-                        clip_max,
-                        TAB_SPACES,
-                        accent,
-                        &mut layer.mono_glyphs,
-                        &mut layer.color_glyphs,
-                    ) + 2.0;
-                }
-            }
-            MdBlockKind::Callout { kind, title } => {
-                pen_x += 14.0;
-                if !reveal_raw {
-                    if row == block.row_range.start {
-                        let ac = Rgba::from_hex(kind.accent_hex(), 1.0);
-                        let hdr = format!("◆ {title}");
-                        shaper.shape_styled(
-                            &hdr,
-                            TextStyle::sans(row_font_px, true, false),
-                            pen_x,
-                            line_y,
-                            unit_h,
-                            clip_min,
-                            clip_max,
-                            TAB_SPACES,
-                            ac,
-                            &mut layer.mono_glyphs,
-                            &mut layer.color_glyphs,
-                        );
-                        if is_active_row {
-                            let caret_h = (row_font_px * 1.32)
-                                .round()
-                                .clamp(16.0, (unit_h - 2.0).max(16.0));
-                            let caret_y = (line_y + (unit_h - caret_h) * 0.5).round();
-                            out.active_cursor_screen = (pen_x, caret_y, caret_h);
-                            if hud.cursor_visible {
-                                layer.fg_quads.push(QuadInstance::rounded(
-                                    pen_x.round(),
-                                    caret_y,
-                                    2.0,
-                                    caret_h,
-                                    1.0,
-                                    ac,
-                                    0.0,
-                                    Rgba::TRANSPARENT,
-                                ));
-                            }
-                        }
-                        return;
-                    }
-                    content_start_in_line = quote_content_start_in_line(&self.line_scratch);
-                }
-            }
-            MdBlockKind::BlockQuote => {
-                pen_x += 14.0;
-                text_tint = Rgba::from_hex(0x94A3B8, 1.0);
-                if !reveal_raw {
-                    content_start_in_line = quote_content_start_in_line(&self.line_scratch);
-                }
-            }
-            _ => {}
-        }
-
-        let runs = parse_inline_runs(&self.line_scratch, content_start_in_line, reveal_raw);
-        let content_origin_x = pen_x;
-
-        if rm.wrapped_lines > 1 && rm.wrap_max_cols > 0 {
-            compute_line_wrap_ranges(
-                &self.line_scratch,
-                content_start_in_line,
-                rm.wrap_max_cols as usize,
-                TAB_SPACES,
-                &mut self.wrap_scratch,
-            );
-        } else {
-            let cs = content_start_in_line.min(self.line_scratch.len());
-            self.wrap_scratch.clear();
-            self.wrap_scratch.push(cs..self.line_scratch.len());
-        }
-        let seg_count = self.wrap_scratch.len();
-
-        // `(seg_i, byte_range_in_line, start_x, end_x, TextStyle)` across all soft-wrapped sub-lines
-        let mut sub_run_coords: Vec<(usize, Range<usize>, f32, f32, TextStyle)> =
-            Vec::with_capacity(runs.len() + seg_count);
-
-        for seg_i in 0..seg_count {
-            let seg_r = self.wrap_scratch[seg_i].clone();
-            let sub_y = line_y + (seg_i as f32) * unit_h;
-            let mut sub_pen_x = content_origin_x;
-
-            for InlineRun {
-                line_byte_range: r_bytes,
-                style: in_style,
-            } in &runs
-            {
-                let ov_s = r_bytes.start.max(seg_r.start);
-                let ov_e = r_bytes.end.min(seg_r.end);
-                if ov_s >= ov_e && !(r_bytes.is_empty() && ov_s == seg_r.start) {
-                    continue;
-                }
-                let slice = &self.line_scratch[ov_s..ov_e];
-                let (t_style, tint) = match in_style {
-                    InlineStyle::Normal => (base_row_style, text_tint),
-                    InlineStyle::Bold => (
-                        TextStyle::sans(row_font_px, true, base_row_style.italic),
-                        Rgba::from_hex(0xF8FAFC, 1.0),
-                    ),
-                    InlineStyle::Italic => (
-                        TextStyle::sans(row_font_px, base_row_style.bold, true),
-                        text_tint,
-                    ),
-                    InlineStyle::BoldItalic => (
-                        TextStyle::sans(row_font_px, true, true),
-                        Rgba::from_hex(0xF8FAFC, 1.0),
-                    ),
-                    InlineStyle::Strikethrough => (base_row_style, Rgba::from_hex(0x64748B, 1.0)),
-                    InlineStyle::InlineCode => (
-                        TextStyle::mono((row_font_px * 0.90).round()),
-                        Rgba::from_hex(0xF472B6, 1.0),
-                    ),
-                    InlineStyle::Link { .. } => (base_row_style, accent),
-                };
-
-                if matches!(in_style, InlineStyle::InlineCode) && !slice.is_empty() {
-                    let w =
-                        shaper.x_offset_for_styled_byte(slice, t_style, slice.len(), TAB_SPACES);
-                    layer.bg_quads.push(QuadInstance::rounded(
-                        sub_pen_x - 3.0,
-                        sub_y + 3.0,
-                        w + 6.0,
-                        (unit_h - 6.0).max(12.0),
-                        4.0,
-                        Rgba::from_hex(0x1E2536, 0.95),
-                        1.0,
-                        Rgba::from_hex(0x2D374E, 1.0),
-                    ));
-                    sub_pen_x += 2.0;
-                }
-
-                let start_x = sub_pen_x;
-                let end_x = shaper.shape_styled(
-                    slice,
-                    t_style,
-                    start_x,
-                    sub_y,
-                    unit_h,
-                    clip_min,
-                    clip_max,
-                    TAB_SPACES,
-                    tint,
-                    &mut layer.mono_glyphs,
-                    &mut layer.color_glyphs,
-                );
-
-                if matches!(in_style, InlineStyle::InlineCode) && !slice.is_empty() {
-                    sub_pen_x = end_x + 3.0;
-                } else {
-                    sub_pen_x = end_x;
-                }
-
-                if matches!(in_style, InlineStyle::Link { .. }) && end_x > start_x {
-                    layer.bg_quads.push(QuadInstance::solid(
-                        start_x.max(clip_min),
-                        sub_y + unit_h - 4.0,
-                        (end_x - start_x).max(2.0),
-                        1.0,
-                        Rgba::from_hex(0x38BDF8, 0.65),
-                    ));
-                }
-                if matches!(in_style, InlineStyle::Strikethrough) && end_x > start_x {
-                    layer.bg_quads.push(QuadInstance::solid(
-                        start_x.max(clip_min),
-                        sub_y + unit_h * 0.52,
-                        (end_x - start_x).max(2.0),
-                        1.2,
-                        Rgba::from_hex(0x64748B, 0.9),
-                    ));
-                }
-
-                sub_run_coords.push((seg_i, ov_s..ov_e, start_x, end_x, t_style));
-            }
-        }
-
-        let map_byte_on_seg =
-            |target_seg: usize, local_b: usize, sh: &mut TextShaper| -> f32 {
-                let mut last_end = content_origin_x;
-                for (si, r, sx, ex, st) in &sub_run_coords {
-                    if *si != target_seg {
-                        continue;
-                    }
-                    if local_b <= r.start {
-                        return *sx;
-                    }
-                    if local_b <= r.end {
-                        let mut safe_b = local_b.min(self.line_scratch.len());
-                        while safe_b > r.start && !self.line_scratch.is_char_boundary(safe_b) {
-                            safe_b -= 1;
-                        }
-                        let sub = &self.line_scratch[r.start..safe_b];
-                        return *sx
-                            + sh.x_offset_for_styled_byte(sub, *st, sub.len(), TAB_SPACES);
-                    }
-                    last_end = *ex;
-                }
-                last_end
-            };
-
-        let row_with_nl = line_byte_range.end + 1;
-        for (sel_i, sel) in selections.iter().enumerate() {
-            let sr = sel.byte_range(snap);
-            if !sr.is_empty() && sr.start < row_with_nl && sr.end > line_byte_range.start {
-                let ls_row = sr.start.saturating_sub(line_byte_range.start);
-                let le_row = sr
-                    .end
-                    .saturating_sub(line_byte_range.start)
-                    .min(self.line_scratch.len());
-
-                for (seg_i, seg_r) in self.wrap_scratch.iter().enumerate() {
-                    let is_last = seg_i + 1 == seg_count;
-                    if le_row <= seg_r.start && !(is_last && sr.end > line_byte_range.end && ls_row <= seg_r.end) {
-                        continue;
-                    }
-                    if ls_row >= seg_r.end && !is_last {
-                        continue;
-                    }
-                    let sub_y = line_y + (seg_i as f32) * unit_h;
-                    let sub_ls = ls_row.max(seg_r.start);
-                    let sub_le = le_row.min(seg_r.end);
-                    let sx = map_byte_on_seg(seg_i, sub_ls, shaper).max(clip_min);
-                    let mut ex = map_byte_on_seg(seg_i, sub_le, shaper);
-                    if is_last && sr.end > line_byte_range.end {
-                        ex += 6.0;
-                    }
-                    ex = ex.max(sx + 2.0).min(clip_max);
-                    if ex > sx {
-                        layer.bg_quads.push(QuadInstance::rounded(
-                            sx,
-                            sub_y + 1.0,
-                            ex - sx,
-                            unit_h - 2.0,
-                            4.0,
-                            Rgba::from_hex(0x264F78, 0.68),
-                            0.0,
-                            Rgba::TRANSPARENT,
-                        ));
-                        if is_focused_pane && sel_i == 0 && floating_format_anchor.is_none() {
-                            *floating_format_anchor = Some((sx, sub_y));
-                        }
-                    }
-                }
-            }
-
-            let head_off = snap.resolve_anchor(&sel.head);
-            let head_pt = snap.offset_to_point(head_off);
-            if is_focused_pane && head_pt.row == row {
-                let col_b = head_pt.column as usize;
-                let mut target_seg = 0usize;
-                for (si, seg_r) in self.wrap_scratch.iter().enumerate() {
-                    if col_b < seg_r.end || si + 1 == seg_count {
-                        target_seg = si;
-                        break;
-                    }
-                }
-                let sub_y = line_y + (target_seg as f32) * unit_h;
-                let cx = map_byte_on_seg(target_seg, col_b, shaper);
-                let caret_h = (row_font_px * 1.32)
-                    .round()
-                    .clamp(16.0, (unit_h - 2.0).max(16.0));
-                let caret_y = (sub_y + (unit_h - caret_h) * 0.5).round();
-                if sel_i == 0 {
-                    out.active_cursor_screen = (cx, caret_y, caret_h);
-                }
-                if hud.cursor_visible && cx >= clip_min - 2.0 {
-                    layer.fg_quads.push(QuadInstance::rounded(
-                        cx.round(),
-                        caret_y,
-                        2.0,
-                        caret_h,
-                        1.0,
-                        Rgba::from_hex(0x58A6FF, 1.0),
-                        0.0,
-                        Rgba::TRANSPARENT,
-                    ));
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_mono_selections_and_carets_on_subline(
-        &self,
-        row: u32,
-        sub_y: f32,
-        unit_h: f32,
-        line_byte_range: &Range<usize>,
-        seg_r: &Range<usize>,
-        is_last_seg: bool,
-        origin_x: f32,
-        clip_min: f32,
-        clip_max: f32,
-        style: TextStyle,
-        is_focused_pane: bool,
-        selections: &[onetext_workspace::Selection],
-        snap: &onetext_rope::BufferSnapshot,
-        cursor_visible: bool,
-        shaper: &mut TextShaper,
-        layer: &mut RenderLayer,
-        out: &mut FrameUiOutput,
-        floating_format_anchor: &mut Option<(f32, f32)>,
-    ) {
-        let seg_str = &self.line_scratch[seg_r.clone()];
-        let seg_abs_start = line_byte_range.start + seg_r.start;
-        let seg_abs_end = if is_last_seg {
-            line_byte_range.end + 1
-        } else {
-            line_byte_range.start + seg_r.end
-        };
-
-        for (sel_i, sel) in selections.iter().enumerate() {
-            let sr = sel.byte_range(snap);
-            if !sr.is_empty() && sr.start < seg_abs_end && sr.end > seg_abs_start {
-                let ls = sr.start.saturating_sub(seg_abs_start);
-                let le = sr.end.saturating_sub(seg_abs_start).min(seg_str.len());
-                let sx = (origin_x
-                    + shaper.x_offset_for_styled_byte(seg_str, style, ls, TAB_SPACES))
-                .max(clip_min);
-                let ex = (origin_x
-                    + shaper.x_offset_for_styled_byte(seg_str, style, le, TAB_SPACES))
-                .max(sx + 2.0)
-                .min(clip_max);
-                if ex > sx {
-                    layer.bg_quads.push(QuadInstance::rounded(
-                        sx,
-                        sub_y,
-                        ex - sx,
-                        unit_h,
-                        3.0,
-                        Rgba::from_hex(0x264F78, 0.72),
-                        0.0,
-                        Rgba::TRANSPARENT,
-                    ));
-                    if is_focused_pane && sel_i == 0 && floating_format_anchor.is_none() {
-                        *floating_format_anchor = Some((sx, sub_y));
-                    }
-                }
-            }
-
-            let head_off = snap.resolve_anchor(&sel.head);
-            let head_pt = snap.offset_to_point(head_off);
-            let col_b = head_pt.column as usize;
-            if is_focused_pane
-                && head_pt.row == row
-                && col_b >= seg_r.start
-                && (col_b < seg_r.end || (is_last_seg && col_b <= seg_r.end))
-            {
-                let local_col = col_b.saturating_sub(seg_r.start).min(seg_str.len());
-                let cx = origin_x
-                    + shaper.x_offset_for_styled_byte(seg_str, style, local_col, TAB_SPACES);
-                if sel_i == 0 {
-                    out.active_cursor_screen = (cx, sub_y, unit_h);
-                }
-                if cursor_visible && cx >= clip_min {
-                    layer.fg_quads.push(QuadInstance::rounded(
-                        cx.round(),
-                        sub_y + 1.0,
-                        2.0,
-                        (unit_h - 2.0).max(2.0),
-                        1.0,
-                        Rgba::from_hex(0x58A6FF, 1.0),
-                        0.0,
-                        Rgba::TRANSPARENT,
-                    ));
-                }
-            }
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2151,20 +1194,6 @@ fn shape_code_line_with_highlights(
             &mut layer.color_glyphs,
         );
     }
-}
-
-fn resolve_image_path(base_dir: Option<&Path>, raw_url: &str) -> Option<PathBuf> {
-    let p = Path::new(raw_url);
-    if p.is_absolute() && p.exists() {
-        return Some(p.to_path_buf());
-    }
-    if let Some(dir) = base_dir {
-        let joined = dir.join(p);
-        if joined.exists() {
-            return Some(joined);
-        }
-    }
-    None
 }
 
 fn decimal_digits(mut n: u32) -> u32 {

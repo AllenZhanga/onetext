@@ -1,6 +1,9 @@
 //! Pure standard Markdown (GFM + Callout) AST block analyzer, inline syntax-hiding run mapper,
 //! `/` slash commands, visual GFM table engine, and block drag-and-drop transforms.
 
+mod inline;
+mod layout;
+mod mermaid;
 mod slash_and_table;
 
 use std::ops::Range;
@@ -9,6 +12,15 @@ use onetext_rope::Rope;
 use onetext_syntax::LanguageId;
 use unicode_width::UnicodeWidthStr;
 
+pub use inline::{InlineRun, InlineStyle, format_latex_readable, parse_inline_runs};
+pub use layout::{
+    WrappedRunSegment, WrappedVisualLine, compute_table_column_widths, inline_pill_extra_px,
+    wrap_inline_runs,
+};
+pub use mermaid::{
+    MermaidDiagramKind, MermaidEdgePath, MermaidEdgeStyle, MermaidLayout, MermaidLifeline,
+    MermaidNodeBox, MermaidNodeShape, MermaidSubgraphBox, parse_and_layout_mermaid,
+};
 pub use slash_and_table::{
     GfmTable, SLASH_COMMANDS, SlashCommand, TableAlign, TableCell, filter_slash_commands,
 };
@@ -27,11 +39,13 @@ pub enum CalloutKind {
 impl CalloutKind {
     pub fn from_tag(tag: &str) -> Option<Self> {
         match tag.trim().to_ascii_uppercase().as_str() {
-            "NOTE" | "INFO" => Some(Self::Note),
-            "TIP" | "HINT" | "SUCCESS" => Some(Self::Tip),
-            "IMPORTANT" => Some(Self::Important),
-            "WARNING" | "WARN" => Some(Self::Warning),
-            "CAUTION" | "DANGER" | "ERROR" => Some(Self::Caution),
+            "NOTE" | "INFO" | "ABSTRACT" | "SUMMARY" | "TLDR" | "TODO" | "QUOTE" => {
+                Some(Self::Note)
+            }
+            "TIP" | "HINT" | "SUCCESS" | "DONE" | "CHECK" => Some(Self::Tip),
+            "IMPORTANT" | "EXAMPLE" => Some(Self::Important),
+            "WARNING" | "WARN" | "QUESTION" | "HELP" | "FAQ" => Some(Self::Warning),
+            "CAUTION" | "DANGER" | "ERROR" | "BUG" | "FAILURE" | "FAIL" => Some(Self::Caution),
             _ => None,
         }
     }
@@ -68,9 +82,13 @@ impl CalloutKind {
 }
 
 /// Structural block categories in a pure Markdown document.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MdBlockKind {
     Blank,
+    Frontmatter,
+    MathBlock {
+        closed: bool,
+    },
     Heading {
         level: u8,
         content_byte_offset: usize,
@@ -100,6 +118,7 @@ pub enum MdBlockKind {
         language_tag: String,
         language_id: LanguageId,
         closed: bool,
+        mermaid: Option<Box<MermaidLayout>>,
     },
     Table(Box<GfmTable>),
     HorizontalRule,
@@ -111,32 +130,12 @@ pub enum MdBlockKind {
 }
 
 /// Contiguous structural block spanning `row_range` (`start_row..end_row` exclusive) and `byte_range`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MdBlock {
     pub index: usize,
     pub row_range: Range<u32>,
     pub byte_range: Range<usize>,
     pub kind: MdBlockKind,
-}
-
-/// Inline typographic style applied to a visible span of a Markdown line after syntax marker hiding.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InlineStyle {
-    Normal,
-    Bold,
-    Italic,
-    BoldItalic,
-    Strikethrough,
-    InlineCode,
-    Link { url: String },
-}
-
-/// Visible text segment within a single Markdown line mapped directly to its underlying line byte range.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InlineRun {
-    /// Byte range relative to the start of the full raw line (`0..line.len()`).
-    pub line_byte_range: Range<usize>,
-    pub style: InlineStyle,
 }
 
 /// Complete block-level projection of a Markdown [`Rope`], rebuilt incrementally on version changes.
@@ -179,6 +178,34 @@ impl MarkdownDocument {
             let line_text = &full_text[line_range.clone()];
             let trimmed = line_text.trim();
 
+            // 0. YAML Frontmatter (`---` on row 0 closed by `---` or `...` within 128 lines)
+            if r == 0 && trimmed == "---" {
+                let limit = total_rows.min(128);
+                let mut close_r = None;
+                for check_r in 1..limit {
+                    let ct = full_text[line_ranges[check_r].clone()].trim();
+                    if ct == "---" || ct == "..." {
+                        close_r = Some(check_r as u32);
+                        break;
+                    }
+                }
+                if let Some(cr) = close_r {
+                    let end_r = cr + 1;
+                    let end_b = line_ranges[cr as usize].end;
+                    for slot in &mut row_to_block[0..end_r as usize] {
+                        *slot = idx as u32;
+                    }
+                    blocks.push(MdBlock {
+                        index: idx,
+                        row_range: 0..end_r,
+                        byte_range: line_range.start..end_b,
+                        kind: MdBlockKind::Frontmatter,
+                    });
+                    r = end_r;
+                    continue;
+                }
+            }
+
             // 1. Blank line
             if trimmed.is_empty() {
                 row_to_block[r as usize] = idx as u32;
@@ -192,11 +219,56 @@ impl MarkdownDocument {
                 continue;
             }
 
+            // 1b. Display Math Block (`$$...$$` single-line or multi-line `$$\n...\n$$`)
+            if trimmed.starts_with("$$") {
+                if trimmed.len() > 4 && trimmed.ends_with("$$") {
+                    row_to_block[r as usize] = idx as u32;
+                    blocks.push(MdBlock {
+                        index: idx,
+                        row_range: r..(r + 1),
+                        byte_range: line_range,
+                        kind: MdBlockKind::MathBlock { closed: true },
+                    });
+                    r += 1;
+                    continue;
+                }
+                if trimmed == "$$" {
+                    let start_r = r;
+                    let start_b = line_range.start;
+                    let mut end_b = line_range.end;
+                    let mut closed = false;
+                    r += 1;
+                    while (r as usize) < total_rows {
+                        let lr = &line_ranges[r as usize];
+                        let lt = full_text[lr.clone()].trim();
+                        end_b = lr.end;
+                        if lt == "$$" {
+                            closed = true;
+                            r += 1;
+                            break;
+                        }
+                        r += 1;
+                    }
+                    for slot in &mut row_to_block[start_r as usize..r as usize] {
+                        *slot = idx as u32;
+                    }
+                    blocks.push(MdBlock {
+                        index: idx,
+                        row_range: start_r..r,
+                        byte_range: start_b..end_b,
+                        kind: MdBlockKind::MathBlock { closed },
+                    });
+                    continue;
+                }
+            }
+
             // 2. Fenced Code Block (``` or ~~~)
             if let Some((fence_char, fence_len, tag)) = parse_fence_open(line_text) {
                 let start_r = r;
                 let start_b = line_range.start;
                 let mut end_b = line_range.end;
+                let body_start_r = (r + 1) as usize;
+                let mut body_end_r = body_start_r;
                 let mut closed = false;
                 r += 1;
                 while (r as usize) < total_rows {
@@ -205,15 +277,24 @@ impl MarkdownDocument {
                     end_b = lr.end;
                     if is_fence_close(lt, fence_char, fence_len) {
                         closed = true;
+                        body_end_r = r as usize;
                         r += 1;
                         break;
                     }
                     r += 1;
+                    body_end_r = r as usize;
                 }
                 for slot in &mut row_to_block[start_r as usize..r as usize] {
                     *slot = idx as u32;
                 }
                 let lang_id = LanguageId::from_tag(&tag).unwrap_or(LanguageId::PlainText);
+                let mermaid = if lang_id == LanguageId::Mermaid && body_start_r < body_end_r {
+                    let body_s = line_ranges[body_start_r].start;
+                    let body_e = line_ranges[body_end_r - 1].end;
+                    parse_and_layout_mermaid(&full_text[body_s..body_e]).map(Box::new)
+                } else {
+                    None
+                };
                 blocks.push(MdBlock {
                     index: idx,
                     row_range: start_r..r,
@@ -222,6 +303,7 @@ impl MarkdownDocument {
                         language_tag: tag,
                         language_id: lang_id,
                         closed,
+                        mermaid,
                     },
                 });
                 continue;
@@ -259,9 +341,20 @@ impl MarkdownDocument {
                 let mut col_display_widths = vec![4usize; col_count];
                 for (_, cells) in &table_rows {
                     for (ci, cell) in cells.iter().enumerate() {
-                        let w = UnicodeWidthStr::width(cell.text.as_str()).max(4);
-                        if w > col_display_widths[ci] {
-                            col_display_widths[ci] = w;
+                        let runs = parse_inline_runs(&cell.text, 0, false);
+                        let mut max_line_w = 0usize;
+                        let mut cur_w = 0usize;
+                        for run in &runs {
+                            if run.style.hard_break {
+                                max_line_w = max_line_w.max(cur_w);
+                                cur_w = 0;
+                            } else {
+                                cur_w += UnicodeWidthStr::width(run.visible_text(&cell.text));
+                            }
+                        }
+                        max_line_w = max_line_w.max(cur_w).max(4);
+                        if max_line_w > col_display_widths[ci] {
+                            col_display_widths[ci] = max_line_w;
                         }
                     }
                 }
@@ -450,166 +543,6 @@ impl MarkdownDocument {
     }
 }
 
-/// Parses inline Markdown spans within `line[content_start..]` while hiding syntax delimiters
-/// (`**`, `*`, `~~`, `` ` ``, `[label](url)`) in Default Feishu/Typora Live Mode.
-///
-/// When `reveal_raw` is `true` (Raw mode or optional active-line reveal), returns a single unhidden run.
-pub fn parse_inline_runs(line: &str, content_start: usize, reveal_raw: bool) -> Vec<InlineRun> {
-    let mut start = content_start.min(line.len());
-    while start > 0 && !line.is_char_boundary(start) {
-        start -= 1;
-    }
-    if reveal_raw || start >= line.len() {
-        return if start < line.len() {
-            vec![InlineRun {
-                line_byte_range: start..line.len(),
-                style: InlineStyle::Normal,
-            }]
-        } else {
-            Vec::new()
-        };
-    }
-
-    let mut runs = Vec::new();
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = start;
-    let mut normal_start = start;
-
-    let flush_normal = |runs: &mut Vec<InlineRun>, ns: usize, ne: usize| {
-        if ns < ne {
-            runs.push(InlineRun {
-                line_byte_range: ns..ne,
-                style: InlineStyle::Normal,
-            });
-        }
-    };
-
-    while i < len {
-        // 1. Inline code `` `code` ``
-        if bytes[i] == b'`'
-            && let Some(rel_close) = memchr::memchr(b'`', &bytes[i + 1..])
-            && rel_close > 0
-        {
-            flush_normal(&mut runs, normal_start, i);
-            let inner_s = i + 1;
-            let inner_e = inner_s + rel_close;
-            runs.push(InlineRun {
-                line_byte_range: inner_s..inner_e,
-                style: InlineStyle::InlineCode,
-            });
-            i = inner_e + 1;
-            normal_start = i;
-            continue;
-        }
-
-        // 2. Bold+Italic `***text***`
-        if i + 6 <= len
-            && &bytes[i..i + 3] == b"***"
-            && let Some(rel_close) = find_subslice(&bytes[i + 3..], b"***")
-            && rel_close > 0
-        {
-            flush_normal(&mut runs, normal_start, i);
-            let inner_s = i + 3;
-            let inner_e = inner_s + rel_close;
-            runs.push(InlineRun {
-                line_byte_range: inner_s..inner_e,
-                style: InlineStyle::BoldItalic,
-            });
-            i = inner_e + 3;
-            normal_start = i;
-            continue;
-        }
-
-        // 3. Bold `**text**`
-        if i + 4 <= len
-            && &bytes[i..i + 2] == b"**"
-            && let Some(rel_close) = find_subslice(&bytes[i + 2..], b"**")
-            && rel_close > 0
-        {
-            flush_normal(&mut runs, normal_start, i);
-            let inner_s = i + 2;
-            let inner_e = inner_s + rel_close;
-            runs.push(InlineRun {
-                line_byte_range: inner_s..inner_e,
-                style: InlineStyle::Bold,
-            });
-            i = inner_e + 2;
-            normal_start = i;
-            continue;
-        }
-
-        // 4. Strikethrough `~~text~~`
-        if i + 4 <= len
-            && &bytes[i..i + 2] == b"~~"
-            && let Some(rel_close) = find_subslice(&bytes[i + 2..], b"~~")
-            && rel_close > 0
-        {
-            flush_normal(&mut runs, normal_start, i);
-            let inner_s = i + 2;
-            let inner_e = inner_s + rel_close;
-            runs.push(InlineRun {
-                line_byte_range: inner_s..inner_e,
-                style: InlineStyle::Strikethrough,
-            });
-            i = inner_e + 2;
-            normal_start = i;
-            continue;
-        }
-
-        // 5. Italic `*text*`
-        if bytes[i] == b'*'
-            && i + 2 < len
-            && bytes[i + 1] != b' '
-            && bytes[i + 1] != b'*'
-            && let Some(rel_close) = memchr::memchr(b'*', &bytes[i + 1..])
-            && rel_close > 0
-        {
-            flush_normal(&mut runs, normal_start, i);
-            let inner_s = i + 1;
-            let inner_e = inner_s + rel_close;
-            runs.push(InlineRun {
-                line_byte_range: inner_s..inner_e,
-                style: InlineStyle::Italic,
-            });
-            i = inner_e + 1;
-            normal_start = i;
-            continue;
-        }
-
-        // 6. Inline Link `[label](url)`
-        if bytes[i] == b'['
-            && let Some(rel_rb) = memchr::memchr(b']', &bytes[i + 1..])
-        {
-            let rb = i + 1 + rel_rb;
-            if rb + 1 < len
-                && bytes[rb + 1] == b'('
-                && let Some(rel_rp) = memchr::memchr(b')', &bytes[rb + 2..])
-            {
-                let rp = rb + 2 + rel_rp;
-                if rb > i + 1 {
-                    flush_normal(&mut runs, normal_start, i);
-                    runs.push(InlineRun {
-                        line_byte_range: (i + 1)..rb,
-                        style: InlineStyle::Link {
-                            url: line[rb + 2..rp].to_string(),
-                        },
-                    });
-                    i = rp + 1;
-                    normal_start = i;
-                    continue;
-                }
-            }
-        }
-
-        let step = line[i..].chars().next().map_or(1, char::len_utf8);
-        i += step;
-    }
-
-    flush_normal(&mut runs, normal_start, len);
-    runs
-}
-
 /// Toggles symmetric Markdown inline delimiter (`**`, `*`, `~~`, `` ` ``) around `selection` in `rope`.
 /// Returns `(replace_range, replacement_string, new_inner_selection_range)`.
 pub fn plan_toggle_inline_delimiter(
@@ -647,10 +580,6 @@ pub fn plan_toggle_inline_delimiter(
     let inner_start = selection.start + dlen;
     let inner_end = inner_start + sel_text.len();
     (selection, wrapped, inner_start..inner_end)
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    memchr::memmem::find(haystack, needle)
 }
 
 fn parse_fence_open(line: &str) -> Option<(u8, usize, String)> {
@@ -919,5 +848,85 @@ mod tests {
         );
         assert!(formatted.contains("| 模块    |  延迟 |"));
         assert!(formatted.contains("| OneText | 130us |"));
+    }
+
+    #[test]
+    fn nested_inline_math_escapes_html_and_snake_case_safety() {
+        // Bold wrapping inline code (`**`< 50ms`**`) + link wrapping bold + snake_case `_` safety
+        let line = "**`< 50ms`** [**OneText**](https://example.com) foo_bar_baz ==hot== $O(n \\times m)$ \\| <br/>next";
+        let runs = parse_inline_runs(line, 0, false);
+
+        assert!(runs.iter().any(|r| r.style.bold && r.style.code && r.visible_text(line) == "< 50ms"));
+        assert!(runs.iter().any(|r| r.style.bold && r.style.link_url.as_deref() == Some("https://example.com") && r.visible_text(line) == "OneText"));
+        assert!(runs.iter().any(|r| !r.style.italic && r.visible_text(line).contains("foo_bar_baz")));
+        assert!(runs.iter().any(|r| r.style.highlight && r.visible_text(line) == "hot"));
+        assert!(runs.iter().any(|r| r.style.math && r.visible_text(line) == "O(n × m)"));
+        assert!(runs.iter().any(|r| r.visible_text(line) == "|"));
+        assert!(runs.iter().any(|r| r.style.hard_break));
+
+        // Multi-backtick inline code
+        let mb = "Use `` `code` `` here";
+        let mb_runs = parse_inline_runs(mb, 0, false);
+        assert!(mb_runs.iter().any(|r| r.style.code && r.visible_text(mb) == "`code`"));
+
+        // Prices must NOT falsely trigger inline math
+        let price = "Costs $100 and $200 today";
+        let price_runs = parse_inline_runs(price, 0, false);
+        assert!(!price_runs.iter().any(|r| r.style.math));
+
+        // Multi-byte UTF-8 right after `<` must never panic
+        let utf8_angle = "目标 <中文> 与 <小于50ms> 以及 <b>中文</b>";
+        let utf8_runs = parse_inline_runs(utf8_angle, 0, false);
+        assert!(utf8_runs.iter().any(|r| r.style.bold && r.visible_text(utf8_angle) == "中文"));
+        assert!(utf8_runs.iter().any(|r| r.visible_text(utf8_angle).contains("小于50ms")));
+
+        // Outer-pipe-optional GFM table + Frontmatter + MathBlock + Mermaid block
+        let doc_src = concat!(
+            "---\n",
+            "title: AI Spec\n",
+            "---\n",
+            "\n",
+            "$$\n",
+            "E = mc^2\n",
+            "$$\n",
+            "\n",
+            "A | B\n",
+            "--- | ---\n",
+            "1 | 2\n",
+            "\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[In] --> B[Out]\n",
+            "```\n",
+        );
+        let rope = Rope::from_str(doc_src);
+        let md = MarkdownDocument::parse(&rope, 1);
+        assert!(matches!(md.block_at_row(0).unwrap().kind, MdBlockKind::Frontmatter));
+        assert!(matches!(md.block_at_row(4).unwrap().kind, MdBlockKind::MathBlock { closed: true }));
+        assert!(matches!(md.block_at_row(8).unwrap().kind, MdBlockKind::Table(_)));
+        if let MdBlockKind::CodeFence { ref mermaid, .. } = md.block_at_row(12).unwrap().kind {
+            assert!(mermaid.is_some());
+        } else {
+            panic!("expected CodeFence with MermaidLayout on row 12");
+        }
+    }
+
+    #[test]
+    fn table_column_allocation_and_cell_wrap() {
+        let md = "| 阶段 | 核心交付内容 |\n| --- | --- |\n| M0 | 一段非常长的里程碑交付说明文本，需要自动换行而不截断 |\n";
+        let rope = Rope::from_str(md);
+        let parsed = MarkdownDocument::parse(&rope, 1);
+        let Some(MdBlockKind::Table(tbl)) = parsed.block_at_row(0).map(|b| &b.kind) else {
+            panic!("expected table");
+        };
+
+        let (widths, total) = compute_table_column_widths(tbl, 340.0, |s, _, _| (s.chars().count() as f32) * 10.0);
+        assert!(widths[0] < widths[1]);
+        assert!(total <= 341.0);
+
+        let cell_text = &tbl.rows[1].1[1].text;
+        let runs = parse_inline_runs(cell_text, 0, false);
+        let wrapped = wrap_inline_runs(cell_text, &runs, (widths[1] - 24.0).max(40.0), 0.0, |s, _| (s.chars().count() as f32) * 10.0);
+        assert!(wrapped.len() >= 2);
     }
 }

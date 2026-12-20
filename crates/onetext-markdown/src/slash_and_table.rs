@@ -117,6 +117,22 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         template: "---\n",
         cursor_offset: 4,
     },
+    SlashCommand {
+        id: "math",
+        label: "公式块    LaTeX Math Block",
+        badge: "∑",
+        keywords: "math latex formula katex gongshi gs 公式 数学",
+        template: "$$\n\n$$",
+        cursor_offset: 3,
+    },
+    SlashCommand {
+        id: "mermaid",
+        label: "流程图    Mermaid Diagram",
+        badge: "◇",
+        keywords: "mermaid flowchart diagram sequence liuchengtu lct 流程图 图表",
+        template: "```mermaid\nflowchart LR\n    A[Start] --> B[End]\n```",
+        cursor_offset: 24,
+    },
 ];
 
 /// Filters `/` slash commands by fuzzy substring / Pinyin initials query (without leading `/`).
@@ -351,7 +367,22 @@ impl GfmTable {
 
 pub(crate) fn is_table_pipe_line(line: &str) -> bool {
     let t = line.trim();
-    t.starts_with('|') && t.ends_with('|') && t.len() >= 3
+    if t.is_empty() || t.starts_with('>') {
+        return false;
+    }
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 pub(crate) fn parse_table_separator(line: &str) -> Option<Vec<TableAlign>> {
@@ -359,7 +390,15 @@ pub(crate) fn parse_table_separator(line: &str) -> Option<Vec<TableAlign>> {
     if !is_table_pipe_line(t) {
         return None;
     }
-    let inner = &t[1..t.len() - 1];
+    let inner = t
+        .strip_prefix('|')
+        .unwrap_or(t);
+    let inner = inner
+        .strip_suffix('|')
+        .unwrap_or(inner);
+    if !inner.contains('|') && !(t.starts_with('|') && t.ends_with('|')) {
+        return None;
+    }
     let mut aligns = Vec::new();
     for part in inner.split('|') {
         let p = part.trim();
@@ -405,20 +444,36 @@ pub(crate) fn parse_table_row_cells(
         i += 1;
     }
 
-    let mut cells = Vec::with_capacity(expected_cols);
+    let trimmed = line.trim();
+    let lead_ws = line.len() - line.trim_start().len();
+    let trim_end = lead_ws + trimmed.len();
+    let has_leading_pipe = trimmed.starts_with('|');
+    let has_trailing_pipe = trimmed.ends_with('|') && pipe_positions.last().copied().is_some_and(|p| p + 1 == trim_end);
+
+    let mut slot_bounds: Vec<(usize, usize)> = Vec::with_capacity(expected_cols);
+    if !has_leading_pipe {
+        let first_pipe = pipe_positions.first().copied().unwrap_or(line.len());
+        slot_bounds.push((0, first_pipe));
+    }
     for w in pipe_positions.windows(2) {
-        let slot_s = w[0] + 1;
-        let slot_e = w[1];
+        slot_bounds.push((w[0] + 1, w[1]));
+    }
+    if !has_trailing_pipe && let Some(&last_pipe) = pipe_positions.last() {
+        slot_bounds.push((last_pipe + 1, line.len()));
+    }
+
+    let mut cells = Vec::with_capacity(expected_cols);
+    for (slot_s, slot_e) in slot_bounds {
         let raw_slice = &line[slot_s..slot_e];
-        let trimmed = raw_slice.trim();
-        let lead_ws = raw_slice.len() - raw_slice.trim_start().len();
-        let content_s = slot_s + lead_ws;
-        let content_e = content_s + trimmed.len();
+        let trimmed_cell = raw_slice.trim();
+        let c_lead = raw_slice.len() - raw_slice.trim_start().len();
+        let content_s = slot_s + c_lead;
+        let content_e = content_s + trimmed_cell.len();
 
         cells.push(TableCell {
             content_byte_range: (line_abs_start + content_s)..(line_abs_start + content_e),
             raw_slot_byte_range: (line_abs_start + slot_s)..(line_abs_start + slot_e),
-            text: trimmed.to_string(),
+            text: trimmed_cell.to_string(),
         });
     }
 

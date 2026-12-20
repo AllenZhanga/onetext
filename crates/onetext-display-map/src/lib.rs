@@ -8,9 +8,12 @@
 
 use std::ops::Range;
 
-use onetext_markdown::{MarkdownDocument, MdBlockKind, quote_content_start_in_line};
+use onetext_markdown::{
+    InlineStyle, MarkdownDocument, MdBlockKind, compute_table_column_widths, parse_inline_runs,
+    quote_content_start_in_line, wrap_inline_runs,
+};
 use onetext_rope::Rope;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Zero-overhead Markdown view modes (`0ms` toggle without copying or mutating the `Buffer`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -47,8 +50,10 @@ impl MarkdownViewMode {
 pub struct ProjectedRowMetrics {
     pub top_y_px: f64,
     pub height_px: f32,
-    /// Height of a single visual sub-line within this row (`height_px == unit_line_height_px * wrapped_lines`).
+    /// Height of a single visual sub-line within this row (`height_px == pad_top*2 + unit_line_height_px * wrapped_lines`).
     pub unit_line_height_px: f32,
+    /// Top padding inside the row box before the first visual sub-line (e.g. GFM table cell vertical padding).
+    pub pad_top_px: f32,
     pub font_scale: f32,
     pub is_proportional: bool,
     pub bold: bool,
@@ -63,6 +68,7 @@ pub struct ProjectedRowMetrics {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RowStyleEntry {
     unit_h: f32,
+    pad_top: f32,
     font_scale: f32,
     proportional: bool,
     bold: bool,
@@ -185,12 +191,24 @@ pub struct DisplayMap {
     variable_mode: bool,
     live_md_cached: bool,
     wrap_cols_cached: Option<usize>,
+    content_width_cached: f32,
+    max_content_width_px: f32,
     reveal_row_cached: Option<u32>,
+    mermaid_toggle_sig: u64,
     version: u64,
     row_count: u32,
     /// Cumulative `y` pixel offset of each row (`len == row_count + 1`). Empty in uniform `O(1)` mode.
     y_prefix: Vec<f64>,
     row_styles: Vec<RowStyleEntry>,
+}
+
+fn hash_row_list(rows: &[u32]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &r in rows {
+        h ^= r as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ (rows.len() as u64)
 }
 
 impl DisplayMap {
@@ -200,7 +218,10 @@ impl DisplayMap {
             variable_mode: false,
             live_md_cached: false,
             wrap_cols_cached: None,
+            content_width_cached: 0.0,
+            max_content_width_px: 0.0,
             reveal_row_cached: None,
+            mermaid_toggle_sig: 0,
             version,
             row_count: row_count.max(1),
             y_prefix: Vec::new(),
@@ -208,8 +229,13 @@ impl DisplayMap {
         }
     }
 
-    /// Rebuilds or updates the projection from a parsed [`MarkdownDocument`] (`< 150µs` for 10,000 lines),
-    /// supporting optional CJK & word-boundary Soft Wrapping (`wrap_cols`).
+    #[inline]
+    pub fn max_content_width_px(&self) -> f32 {
+        self.max_content_width_px
+    }
+
+    /// Rebuilds or updates the projection from a parsed [`MarkdownDocument`] using a lightweight
+    /// `unicode_width` estimator (kept compatible with headless tests & callers without a `TextShaper`).
     #[allow(clippy::too_many_arguments)]
     pub fn sync_markdown(
         &mut self,
@@ -222,6 +248,51 @@ impl DisplayMap {
         active_reveal_row: Option<u32>,
         version: u64,
     ) {
+        let base_font_px = (base_line_height_px / 1.42).max(10.0);
+        let cell_w = base_font_px * 0.6;
+        let content_w = wrap_cols.map_or(900.0, |c| (c as f32) * cell_w).max(240.0);
+        self.sync_markdown_rich(
+            rope,
+            md,
+            base_line_height_px,
+            base_font_px,
+            cell_w,
+            content_w,
+            live_mode,
+            wrap_cols,
+            tab_spaces,
+            active_reveal_row,
+            &[],
+            version,
+            |text, style, font_px, _base_bold| {
+                let cols = UnicodeWidthStr::width(text) as f32;
+                let em = if style.code || style.math { 0.56 } else { 0.54 };
+                cols * font_px * em
+            },
+        );
+    }
+
+    /// Full rich projection pass supporting multi-line wrapped GFM tables, native Mermaid diagram
+    /// canvases, source-toggle invalidation, math/frontmatter blocks, and horizontal overflow tracking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_markdown_rich<F>(
+        &mut self,
+        rope: &Rope,
+        md: &MarkdownDocument,
+        base_line_height_px: f32,
+        base_font_px: f32,
+        cell_w: f32,
+        content_width_px: f32,
+        live_mode: bool,
+        wrap_cols: Option<usize>,
+        tab_spaces: u32,
+        active_reveal_row: Option<u32>,
+        expanded_mermaid_rows: &[u32],
+        version: u64,
+        mut measure_text: F,
+    ) where
+        F: FnMut(&str, &InlineStyle, f32, bool) -> f32,
+    {
         if !live_mode {
             self.sync_code_or_raw(rope, base_line_height_px, wrap_cols, tab_spaces, version);
             return;
@@ -229,13 +300,17 @@ impl DisplayMap {
 
         let base_h = base_line_height_px.max(1.0);
         let rows = rope.line_count().max(1);
+        let eff_content_w = content_width_px.max(180.0);
+        let toggle_sig = hash_row_list(expanded_mermaid_rows);
 
         if self.variable_mode
             && self.live_md_cached
             && self.version == version
             && self.row_count == rows
             && self.wrap_cols_cached == wrap_cols
+            && (self.content_width_cached - eff_content_w).abs() < 1.0
             && self.reveal_row_cached == active_reveal_row
+            && self.mermaid_toggle_sig == toggle_sig
             && (self.base_line_height_px - base_h).abs() < 0.05
         {
             return;
@@ -245,7 +320,10 @@ impl DisplayMap {
         self.variable_mode = true;
         self.live_md_cached = true;
         self.wrap_cols_cached = wrap_cols;
+        self.content_width_cached = eff_content_w;
+        self.max_content_width_px = 0.0;
         self.reveal_row_cached = active_reveal_row;
+        self.mermaid_toggle_sig = toggle_sig;
         self.version = version;
         self.row_count = rows;
 
@@ -258,6 +336,8 @@ impl DisplayMap {
         self.y_prefix.push(0.0);
         let mut line_buf = String::with_capacity(256);
         let mut wrap_scratch = Vec::with_capacity(8);
+        let mut cached_table: Option<(u32, Vec<f32>, f32)> = None;
+        let table_avail_w = (eff_content_w - 12.0).max(200.0);
 
         for r in 0..rows {
             let reveal_raw = active_reveal_row == Some(r);
@@ -265,10 +345,39 @@ impl DisplayMap {
             let mut prefix_cols = 0usize;
             let mut content_start_offset_abs: Option<usize> = None;
             let mut is_quote_like = false;
+            let mut pad_top = 0.0f32;
+            let mut forced_wrapped_lines: Option<u16> = None;
 
             let (unit_h, scale, prop, bold, collapsed) = match md.block_at_row(r) {
                 Some(block) => match &block.kind {
                     MdBlockKind::Blank => ((base_h * 1.28).round(), 1.02, true, false, false),
+                    MdBlockKind::Frontmatter => {
+                        if r == block.row_range.start {
+                            ((base_h * 1.20).round(), 0.88, false, true, false)
+                        } else if r + 1 == block.row_range.end {
+                            (8.0, 0.85, false, false, true)
+                        } else {
+                            ((base_h * 1.02).round(), 0.90, false, false, false)
+                        }
+                    }
+                    MdBlockKind::MathBlock { closed } => {
+                        let single_line = block.row_range.len() == 1;
+                        if single_line {
+                            let lr = rope.line_range(r);
+                            let line_w = (lr.len() as f32) * cell_w * 0.95 + 48.0;
+                            self.max_content_width_px = self.max_content_width_px.max(line_w);
+                            ((base_h * 2.10).round(), 1.02, false, false, false)
+                        } else if r == block.row_range.start {
+                            ((base_h * 1.20).round(), 0.88, false, true, false)
+                        } else if *closed && r + 1 == block.row_range.end {
+                            (8.0, 0.85, false, false, true)
+                        } else {
+                            let lr = rope.line_range(r);
+                            let line_w = (lr.len() as f32) * cell_w * 0.95 + 48.0;
+                            self.max_content_width_px = self.max_content_width_px.max(line_w);
+                            ((base_h * 1.44).round(), 1.02, false, false, false)
+                        }
+                    }
                     MdBlockKind::Paragraph => {
                         can_wrap = true;
                         ((base_h * 1.28).round(), 1.02, true, false, false)
@@ -342,24 +451,77 @@ impl DisplayMap {
                         };
                         (row_h, 1.0, true, is_first, false)
                     }
-                    MdBlockKind::CodeFence { closed, .. } => {
-                        if r == block.row_range.start {
-                            ((base_h * 1.20).round(), 0.88, false, true, false)
+                    MdBlockKind::CodeFence {
+                        closed, mermaid, ..
+                    } => {
+                        let show_diagram = mermaid.is_some()
+                            && !expanded_mermaid_rows.contains(&block.row_range.start);
+                        if show_diagram && let Some(layout) = mermaid {
+                            self.max_content_width_px =
+                                self.max_content_width_px.max(layout.width + 44.0);
+                            if r == block.row_range.start {
+                                ((base_h * 1.36).round(), 0.88, false, true, false)
+                            } else if r == block.row_range.start + 1 {
+                                ((layout.height + 24.0).round(), 0.90, false, false, false)
+                            } else {
+                                (0.0, 0.85, false, false, true)
+                            }
+                        } else if r == block.row_range.start {
+                            ((base_h * 1.36).round(), 0.88, false, true, false)
                         } else if *closed && r + 1 == block.row_range.end {
                             (8.0, 0.85, false, false, true)
                         } else {
-                            can_wrap = true;
-                            prefix_cols = 4;
-                            ((base_h * 1.06).round(), 0.96, false, false, false)
+                            let lr = rope.line_range(r);
+                            if wrap_cols.is_some() && mermaid.is_none() {
+                                can_wrap = true;
+                                prefix_cols = 4;
+                            } else {
+                                let est_w = (lr.len() as f32) * cell_w * 0.95 + 56.0;
+                                self.max_content_width_px = self.max_content_width_px.max(est_w);
+                            }
+                            ((base_h * 1.08).round(), 0.94, false, false, false)
                         }
                     }
                     MdBlockKind::Table(tbl) => {
+                        if cached_table.as_ref().is_none_or(|c| c.0 != tbl.start_row) {
+                            let (cw, tw) =
+                                compute_table_column_widths(tbl, table_avail_w, |txt, st, hdr| {
+                                    measure_text(txt, st, base_font_px, hdr)
+                                });
+                            self.max_content_width_px =
+                                self.max_content_width_px.max(tw + 24.0);
+                            cached_table = Some((tbl.start_row, cw, tw));
+                        }
                         if r == tbl.separator_row {
                             (0.0, 1.0, true, false, true)
-                        } else if r == tbl.start_row {
-                            ((base_h * 1.48).round(), 1.0, true, true, false)
                         } else {
-                            ((base_h * 1.38).round(), 1.0, true, false, false)
+                            let is_header = r == tbl.start_row;
+                            pad_top = if is_header { 8.0 } else { 6.0 };
+                            let col_widths = cached_table
+                                .as_ref()
+                                .map(|c| c.1.as_slice())
+                                .unwrap_or(&[]);
+                            let mut max_lines = 1usize;
+                            if let Some((_, cells)) = tbl.rows.iter().find(|(br, _)| *br == r) {
+                                for (ci, cell) in cells.iter().enumerate() {
+                                    let cell_w_budget = col_widths
+                                        .get(ci)
+                                        .copied()
+                                        .unwrap_or(120.0);
+                                    let inner_w = (cell_w_budget - 24.0).max(32.0);
+                                    let runs = parse_inline_runs(&cell.text, 0, false);
+                                    let wrapped = wrap_inline_runs(
+                                        &cell.text,
+                                        &runs,
+                                        inner_w,
+                                        0.0,
+                                        |txt, st| measure_text(txt, st, base_font_px, is_header),
+                                    );
+                                    max_lines = max_lines.max(wrapped.len());
+                                }
+                            }
+                            forced_wrapped_lines = Some(max_lines.max(1) as u16);
+                            ((base_h * 1.24).round(), 1.0, true, is_header, false)
                         }
                     }
                     MdBlockKind::HorizontalRule => {
@@ -373,7 +535,7 @@ impl DisplayMap {
                 }
             };
 
-            let mut wrapped_lines = 1u16;
+            let mut wrapped_lines = forced_wrapped_lines.unwrap_or(1u16);
             let mut wrap_max_cols = 0u16;
 
             if can_wrap
@@ -406,11 +568,12 @@ impl DisplayMap {
                 }
             }
 
-            let total_row_h = unit_h * (wrapped_lines as f32);
+            let total_row_h = pad_top * 2.0 + unit_h * (wrapped_lines as f32);
             acc_y += total_row_h as f64;
             self.y_prefix.push(acc_y);
             self.row_styles.push(RowStyleEntry {
                 unit_h,
+                pad_top,
                 font_scale: scale,
                 proportional: prop,
                 bold,
@@ -451,7 +614,10 @@ impl DisplayMap {
         self.base_line_height_px = base_h;
         self.live_md_cached = false;
         self.wrap_cols_cached = Some(pane_cols);
+        self.content_width_cached = 0.0;
+        self.max_content_width_px = 0.0;
         self.reveal_row_cached = None;
+        self.mermaid_toggle_sig = 0;
         self.version = version;
         self.row_count = rows;
 
@@ -490,6 +656,7 @@ impl DisplayMap {
             self.y_prefix.push(acc_y);
             self.row_styles.push(RowStyleEntry {
                 unit_h: base_h,
+                pad_top: 0.0,
                 font_scale: 1.0,
                 proportional: false,
                 bold: false,
@@ -505,7 +672,10 @@ impl DisplayMap {
         self.variable_mode = false;
         self.live_md_cached = false;
         self.wrap_cols_cached = None;
+        self.content_width_cached = 0.0;
+        self.max_content_width_px = 0.0;
         self.reveal_row_cached = None;
+        self.mermaid_toggle_sig = 0;
         self.version = version;
         self.row_count = row_count.max(1);
         self.y_prefix.clear();
@@ -540,6 +710,7 @@ impl DisplayMap {
                 top_y_px: top,
                 height_px: h,
                 unit_line_height_px: st.unit_h,
+                pad_top_px: st.pad_top,
                 font_scale: st.font_scale,
                 is_proportional: st.proportional,
                 bold: st.bold,
@@ -554,6 +725,7 @@ impl DisplayMap {
                 top_y_px: (clamped as f64) * (h as f64),
                 height_px: h,
                 unit_line_height_px: h,
+                pad_top_px: 0.0,
                 font_scale: 1.0,
                 is_proportional: false,
                 bold: false,
@@ -681,5 +853,44 @@ mod tests {
             assert_eq!(pair[0].end, pair[1].start);
             assert!(line.is_char_boundary(pair[0].end));
         }
+    }
+
+    #[test]
+    fn table_cell_wrapping_mermaid_toggle_and_overflow_width() {
+        let src = concat!(
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[\"起点节点文本\"] --> B[\"中间处理节点\"] --> C[\"终点输出节点\"]\n",
+            "    C --> D[\"最终落盘渲染\"]\n",
+            "```\n",
+            "\n",
+            "| 阶段 | 核心交付内容 |\n",
+            "| --- | --- |\n",
+            "| M0 | 这是一段很长的表格单元格描述文字，应当在窄视口中自动换为多行显示而不会截断内容 |\n",
+        );
+        let rope = Rope::from_str(src);
+        let md = MarkdownDocument::parse(&rope, 1);
+        let mut dm = DisplayMap::new_uniform(20.0, rope.line_count(), 1);
+
+        // Diagram mode: rows 2..=4 collapsed, row 1 holds rendered diagram canvas height
+        dm.sync_markdown_rich(
+            &rope, &md, 20.0, 15.0, 8.5, 420.0, true, Some(48), 4, None, &[], 1,
+            |txt, _, fpx, _| (UnicodeWidthStr::width(txt) as f32) * fpx * 0.55,
+        );
+        assert!(dm.row_metrics(1).height_px > 60.0);
+        assert!(dm.row_metrics(2).collapsed);
+        assert!(dm.max_content_width_px() > 420.0);
+
+        // Long table row 8 wraps into multiple lines
+        let m_tbl = dm.row_metrics(8);
+        assert!(m_tbl.wrapped_lines >= 2);
+        assert!(m_tbl.pad_top_px > 0.0);
+
+        // Expanded source mode: invalidates cache cleanly and reveals row 2
+        dm.sync_markdown_rich(
+            &rope, &md, 20.0, 15.0, 8.5, 420.0, true, Some(48), 4, None, &[0], 1,
+            |txt, _, fpx, _| (UnicodeWidthStr::width(txt) as f32) * fpx * 0.55,
+        );
+        assert!(!dm.row_metrics(2).collapsed);
     }
 }

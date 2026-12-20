@@ -6,7 +6,9 @@
 mod chrome;
 mod docks;
 mod icons;
+mod markdown_render;
 mod menus;
+mod mermaid_render;
 mod modals;
 mod platform_os;
 mod scene;
@@ -26,7 +28,8 @@ use onetext_gpu::{
     FontSet, GpuRenderer, PrewarmedGpu, SceneBatch, TextShaper, TextStyle, default_cache_dir, wgpu,
 };
 use onetext_markdown::{
-    InlineStyle, MdBlockKind, parse_inline_runs, quote_content_start_in_line,
+    MdBlockKind, TableAlign, compute_table_column_widths, inline_pill_extra_px, parse_inline_runs,
+    quote_content_start_in_line, wrap_inline_runs,
 };
 use onetext_rope::Point;
 use onetext_workspace::{
@@ -40,6 +43,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
+use crate::markdown_render::{measure_inline_run_px, style_for_inline};
 use crate::platform_os::{
     AppUserEvent, install_crash_diagnostic_hook, install_cross_platform_desktop_launcher,
     load_embedded_window_icon, spawn_native_folder_picker, spawn_native_save_file_picker,
@@ -114,6 +118,12 @@ struct BlockDragSession {
     drop_target_row: u32,
 }
 
+struct ScrollbarDragSession {
+    pane_idx: usize,
+    horizontal: bool,
+    grab_offset_px: f32,
+}
+
 struct OneTextApp {
     boot_start: Instant,
     bench_startup: bool,
@@ -136,6 +146,7 @@ struct OneTextApp {
     cursor_pos_px: PhysicalPosition<f64>,
     mouse_selecting_pane: Option<usize>,
     block_drag: Option<BlockDragSession>,
+    scrollbar_drag: Option<ScrollbarDragSession>,
     overlay_menu: AppOverlayMenu,
     pending_quit: bool,
     last_click: Option<(Instant, PhysicalPosition<f64>)>,
@@ -203,6 +214,7 @@ impl OneTextApp {
             cursor_pos_px: PhysicalPosition::new(0.0, 0.0),
             mouse_selecting_pane: None,
             block_drag: None,
+            scrollbar_drag: None,
             overlay_menu: AppOverlayMenu::None,
             pending_quit: false,
             last_click: None,
@@ -413,7 +425,10 @@ impl OneTextApp {
             pane.scroll_y_px = (bottom + margin_y - view_h).max(0.0);
         }
 
-        if pane_layout.live_markdown || ws.soft_wrap {
+        if pane_layout.live_markdown {
+            let max_sx = (pane_layout.content_max_w - pane_layout.visible_content_w).max(0.0);
+            pane.scroll_x_px = pane.scroll_x_px.clamp(0.0, max_sx);
+        } else if ws.soft_wrap {
             pane.scroll_x_px = 0.0;
         } else {
             let cx = line_vis_col * shaper.metrics().cell_width_px;
@@ -899,15 +914,6 @@ impl OneTextApp {
                     drop_target_row: start_row,
                 });
             }
-            UiAction::FocusTableCell {
-                pane_idx,
-                byte_range,
-            } => {
-                ws.active_pane = pane_idx.min(ws.panes.len().saturating_sub(1));
-                if let Some(doc) = ws.active_doc_mut() {
-                    doc.set_single_cursor(byte_range.end);
-                }
-            }
             UiAction::TableAddRow(pane_idx) => {
                 ws.active_pane = pane_idx.min(ws.panes.len().saturating_sub(1));
                 if let Some(doc) = ws.active_doc_mut() {
@@ -924,6 +930,15 @@ impl OneTextApp {
                 ws.active_pane = pane_idx.min(ws.panes.len().saturating_sub(1));
                 if let Some(doc) = ws.active_doc_mut() {
                     doc.format_table_at_cursor();
+                }
+            }
+            UiAction::ToggleMermaidSource {
+                pane_idx,
+                start_row,
+            } => {
+                ws.active_pane = pane_idx.min(ws.panes.len().saturating_sub(1));
+                if let Some(doc) = ws.active_doc_mut() {
+                    doc.toggle_mermaid_source(start_row);
                 }
             }
             UiAction::FormatInline(delim) => {
@@ -981,8 +996,11 @@ impl OneTextApp {
         let line_range = snap.line_range(row);
         let line = snap.slice_to_string(line_range.clone());
 
-        let base_origin_x =
-            pane_layout.rect.x + pane_layout.gutter_w + pane_layout.text_pad_left - pane.scroll_x_px;
+        let base_origin_x = if pane_layout.live_markdown && ws.soft_wrap {
+            pane_layout.rect.x + pane_layout.gutter_w + pane_layout.text_pad_left
+        } else {
+            pane_layout.rect.x + pane_layout.gutter_w + pane_layout.text_pad_left - pane.scroll_x_px
+        };
 
         if !pane_layout.live_markdown {
             let rel_x = (px - base_origin_x).max(0.0);
@@ -1012,7 +1030,9 @@ impl OneTextApp {
         let base_font_px = shaper.metrics().font_size_px;
         let cell_w = shaper.metrics().cell_width_px;
         let row_font_px = (base_font_px * rm.font_scale).round();
-        let base_row_style = TextStyle::sans(row_font_px, rm.bold, false);
+        let theme = crate::theme::Theme::dark();
+        let clip_min = pane_layout.rect.x + pane_layout.gutter_w;
+        let clip_max = pane_layout.rect.x + pane_layout.rect.w - 14.0;
 
         let mut content_start = 0usize;
         let mut pen_x = base_origin_x;
@@ -1022,9 +1042,19 @@ impl OneTextApp {
             && let Some(block) = md.block_at_row(row)
         {
             match &block.kind {
-                MdBlockKind::CodeFence { .. } => {
+                MdBlockKind::CodeFence { mermaid, .. } => {
+                    if mermaid.is_some()
+                        && !doc.md_expanded_mermaid_rows.contains(&block.row_range.start)
+                    {
+                        return Some(line_range.start);
+                    }
                     let code_style = TextStyle::mono((base_font_px * 0.94).round());
-                    let card_x = pane_layout.rect.x + pane_layout.gutter_w + 18.0;
+                    let card_x = clip_min + 4.0;
+                    let card_w = (pane_layout.rect.w - pane_layout.gutter_w - 22.0).max(40.0);
+                    let fence_line_w = shaper.x_offset_for_styled_byte(&line, code_style, line.len(), TAB_SPACES);
+                    let fence_overflow = (fence_line_w + 32.0 - card_w).max(0.0);
+                    let eff_sx = if rm.wrapped_lines > 1 { 0.0 } else { pane.scroll_x_px.min(fence_overflow) };
+                    let text_x = card_x + 14.0 - eff_sx;
                     if rm.wrapped_lines > 1 && rm.wrap_max_cols > 0 {
                         let mut segs = Vec::with_capacity(8);
                         compute_line_wrap_ranges(
@@ -1041,14 +1071,75 @@ impl OneTextApp {
                         let local_b = shaper.byte_at_styled_x(
                             &line[seg_r.clone()],
                             code_style,
-                            (px - card_x).max(0.0),
+                            (px - text_x).max(0.0),
                             TAB_SPACES,
                         );
                         return Some(line_range.start + seg_r.start + local_b);
                     }
                     let local_b =
-                        shaper.byte_at_styled_x(&line, code_style, (px - card_x).max(0.0), TAB_SPACES);
+                        shaper.byte_at_styled_x(&line, code_style, (px - text_x).max(0.0), TAB_SPACES);
                     return Some(line_range.start + local_b);
+                }
+                MdBlockKind::Table(tbl) if !reveal_raw => {
+                    if let Some((logical_r, (_, cells))) = tbl
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (br, _))| *br == row)
+                    {
+                        let is_header = logical_r == 0;
+                        let table_avail_w = (clip_max - clip_min - 12.0).max(200.0);
+                        let (col_widths, total_table_w) =
+                            compute_table_column_widths(tbl, table_avail_w, |txt, st, hdr| {
+                                measure_inline_run_px(shaper, txt, st, base_font_px, hdr)
+                            });
+                        let eff_sx = pane.scroll_x_px.min((total_table_w - table_avail_w).max(0.0));
+                        let mut cell_x = clip_min + 6.0 - eff_sx;
+                        for (ci, cell) in cells.iter().enumerate() {
+                            let col_w = col_widths.get(ci).copied().unwrap_or(120.0);
+                            if px >= cell_x && px <= cell_x + col_w || ci + 1 == cells.len() {
+                                let runs = parse_inline_runs(&cell.text, 0, false);
+                                let inner_w = (col_w - 24.0).max(32.0);
+                                let wrapped = wrap_inline_runs(&cell.text, &runs, inner_w, 0.0, |txt, st| {
+                                    measure_inline_run_px(shaper, txt, st, base_font_px, is_header)
+                                });
+                                let v_idx = (((sub_y_off - rm.pad_top_px).max(0.0)
+                                    / rm.unit_line_height_px.max(1.0))
+                                    .floor() as usize)
+                                    .min(wrapped.len().saturating_sub(1));
+                                let vline = &wrapped[v_idx];
+                                let align = tbl.alignments.get(ci).copied().unwrap_or(TableAlign::Left);
+                                let align_dx = match align {
+                                    TableAlign::Left => 0.0,
+                                    TableAlign::Center => ((inner_w - vline.width_px) * 0.5).max(0.0),
+                                    TableAlign::Right => (inner_w - vline.width_px).max(0.0),
+                                };
+                                let rel_x = px - (cell_x + 12.0 + align_dx);
+                                if rel_x <= 0.0 || vline.segments.is_empty() {
+                                    let first_b = vline.segments.first().map_or(0, |s| s.line_byte_range.start);
+                                    return Some(cell.content_byte_range.start + first_b.min(cell.text.len()));
+                                }
+                                for seg in &vline.segments {
+                                    if rel_x <= seg.x_offset_px + seg.width_px {
+                                        if seg.display_override.is_some() {
+                                            return Some(cell.content_byte_range.start + seg.line_byte_range.end.min(cell.text.len()));
+                                        }
+                                        let (pl, _) = inline_pill_extra_px(&seg.style);
+                                        let (ts, _) = style_for_inline(&seg.style, base_font_px, is_header, theme.fg_primary, &theme);
+                                        let slice = &cell.text[seg.line_byte_range.clone()];
+                                        let sub_b = shaper.byte_at_styled_x(
+                                            slice, ts, (rel_x - seg.x_offset_px - pl).max(0.0), TAB_SPACES,
+                                        );
+                                        return Some(cell.content_byte_range.start + seg.line_byte_range.start + sub_b);
+                                    }
+                                }
+                                let end_b = vline.segments.last().map_or(cell.text.len(), |s| s.line_byte_range.end);
+                                return Some(cell.content_byte_range.start + end_b.min(cell.text.len()));
+                            }
+                            cell_x += col_w;
+                        }
+                    }
+                    return Some(line_range.start);
                 }
                 MdBlockKind::Heading {
                     content_byte_offset,
@@ -1123,28 +1214,26 @@ impl OneTextApp {
             if ov_s >= ov_e {
                 continue;
             }
-            let slice = &line[ov_s..ov_e];
-            let st = match run.style {
-                InlineStyle::Bold => TextStyle::sans(row_font_px, true, base_row_style.italic),
-                InlineStyle::Italic => TextStyle::sans(row_font_px, base_row_style.bold, true),
-                InlineStyle::BoldItalic => TextStyle::sans(row_font_px, true, true),
-                InlineStyle::InlineCode => TextStyle::mono((row_font_px * 0.90).round()),
-                _ => base_row_style,
+            let vis_slice = if let Some(ref ov) = run.display_override {
+                if ov_s == run.line_byte_range.start {
+                    ov.as_str()
+                } else {
+                    continue;
+                }
+            } else {
+                &line[ov_s..ov_e]
             };
-            if matches!(run.style, InlineStyle::InlineCode) {
-                pen_x += 2.0;
-            }
-            let w = shaper.x_offset_for_styled_byte(slice, st, slice.len(), TAB_SPACES);
-            if px <= pen_x + w {
-                let sub_b = shaper.byte_at_styled_x(slice, st, (px - pen_x).max(0.0), TAB_SPACES);
+            let (st, _) = style_for_inline(&run.style, row_font_px, rm.bold, theme.fg_primary, &theme);
+            let (pl, pr) = inline_pill_extra_px(&run.style);
+            let w = shaper.x_offset_for_styled_byte(vis_slice, st, vis_slice.len(), TAB_SPACES);
+            if px <= pen_x + pl + w + pr {
+                if run.display_override.is_some() {
+                    return Some(line_range.start + ov_e);
+                }
+                let sub_b = shaper.byte_at_styled_x(vis_slice, st, (px - pen_x - pl).max(0.0), TAB_SPACES);
                 return Some(line_range.start + ov_s + sub_b);
             }
-            pen_x += w
-                + if matches!(run.style, InlineStyle::InlineCode) {
-                    3.0
-                } else {
-                    0.0
-                };
+            pen_x += pl + w + pr;
         }
 
         if sub_idx + 1 < segs.len() && seg_r.end > seg_r.start {
@@ -2245,8 +2334,37 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                     }
                 }
 
+                // Scrollbar thumb dragging (horizontal & vertical)
+                if let Some(drag) = self.scrollbar_drag.as_ref()
+                    && let Some(pl) = self.last_ui.panes.iter().find(|p| p.pane_idx == drag.pane_idx).copied()
+                    && let Some(ref mut ws) = self.workspace
+                    && let Some(pane) = ws.panes.get_mut(drag.pane_idx)
+                {
+                    if drag.horizontal {
+                        if let (Some(track), Some(thumb)) = (pl.h_scrollbar_track, pl.h_scrollbar_thumb) {
+                            let travel = (track.w - thumb.w).max(1.0);
+                            let prog = ((mx - drag.grab_offset_px - track.x) / travel).clamp(0.0, 1.0);
+                            let max_sx = (pl.content_max_w - pl.visible_content_w).max(0.0);
+                            pane.scroll_x_px = prog * max_sx;
+                        }
+                    } else if let (Some(track), Some(thumb)) = (pl.v_scrollbar_track, pl.v_scrollbar_thumb) {
+                        let travel = (track.h - thumb.h).max(1.0);
+                        let prog = ((my - drag.grab_offset_px - track.y) / travel).clamp(0.0, 1.0) as f64;
+                        let max_sy = (pane.display_map.total_height_px() - (pl.rect.h as f64) * 0.5).max(0.0);
+                        pane.scroll_y_px = prog * max_sy;
+                    }
+                    if let Some(ref win) = self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+
                 // Update cursor icon based on hovered region
                 if let Some(ref win) = self.window {
+                    let over_scrollbar = self.last_ui.panes.iter().any(|p| {
+                        p.h_scrollbar_track.is_some_and(|r| r.contains(mx, my))
+                            || p.v_scrollbar_track.is_some_and(|r| r.contains(mx, my))
+                    });
                     let over_button = self
                         .last_ui
                         .hit_regions
@@ -2259,6 +2377,8 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                         .any(|p| p.is_text_editor && p.rect.contains(mx, my));
                     let icon = if self.block_drag.is_some() {
                         CursorIcon::Grabbing
+                    } else if over_scrollbar {
+                        CursorIcon::Default
                     } else if over_button {
                         CursorIcon::Pointer
                     } else if over_text_pane && !self.overlay_menu.is_open() {
@@ -2341,6 +2461,58 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                         return;
                     }
 
+                    // Check pane scrollbars before editor text hit-testing
+                    for pl in self.last_ui.panes.iter().copied() {
+                        if let (Some(track), Some(thumb)) = (pl.h_scrollbar_track, pl.h_scrollbar_thumb)
+                            && track.contains(mx, my)
+                        {
+                            let grab = if thumb.contains(mx, my) {
+                                mx - thumb.x
+                            } else {
+                                thumb.w * 0.5
+                            };
+                            if let Some(ref mut ws) = self.workspace
+                                && let Some(pane) = ws.panes.get_mut(pl.pane_idx)
+                            {
+                                let travel = (track.w - thumb.w).max(1.0);
+                                let prog = ((mx - grab - track.x) / travel).clamp(0.0, 1.0);
+                                let max_sx = (pl.content_max_w - pl.visible_content_w).max(0.0);
+                                pane.scroll_x_px = prog * max_sx;
+                            }
+                            self.scrollbar_drag = Some(ScrollbarDragSession {
+                                pane_idx: pl.pane_idx,
+                                horizontal: true,
+                                grab_offset_px: grab,
+                            });
+                            self.note_user_activity();
+                            return;
+                        }
+                        if let (Some(track), Some(thumb)) = (pl.v_scrollbar_track, pl.v_scrollbar_thumb)
+                            && track.contains(mx, my)
+                        {
+                            let grab = if thumb.contains(mx, my) {
+                                my - thumb.y
+                            } else {
+                                thumb.h * 0.5
+                            };
+                            if let Some(ref mut ws) = self.workspace
+                                && let Some(pane) = ws.panes.get_mut(pl.pane_idx)
+                            {
+                                let travel = (track.h - thumb.h).max(1.0);
+                                let prog = ((my - grab - track.y) / travel).clamp(0.0, 1.0) as f64;
+                                let max_sy = (pane.display_map.total_height_px() - (pl.rect.h as f64) * 0.5).max(0.0);
+                                pane.scroll_y_px = prog * max_sy;
+                            }
+                            self.scrollbar_drag = Some(ScrollbarDragSession {
+                                pane_idx: pl.pane_idx,
+                                horizontal: false,
+                                grab_offset_px: grab,
+                            });
+                            self.note_user_activity();
+                            return;
+                        }
+                    }
+
                     // Otherwise check if click landed inside an editor pane
                     if let Some(pl) = self
                         .last_ui
@@ -2394,6 +2566,7 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                 }
                 ElementState::Released => {
                     self.mouse_selecting_pane = None;
+                    self.scrollbar_drag = None;
                     if let Some(drag) = self.block_drag.take()
                         && let Some(ref mut ws) = self.workspace
                     {
@@ -2447,13 +2620,17 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                     return;
                 };
                 let metrics = shaper.metrics();
-                let (dx, dy) = match delta {
+                let (mut dx, mut dy) = match delta {
                     MouseScrollDelta::LineDelta(lx, ly) => (
                         -lx * metrics.cell_width_px * 3.0,
                         -(ly as f64) * (metrics.line_height_px as f64) * 3.0,
                     ),
                     MouseScrollDelta::PixelDelta(px) => (-px.x as f32, -px.y),
                 };
+                if self.modifiers.shift_key() && dx.abs() < 0.01 && dy.abs() > 0.01 {
+                    dx = dy as f32;
+                    dy = 0.0;
+                }
 
                 // 1. Scroll Bottom Dock (`Terminal` output scrollback) if hovered — never leak wheel to editor!
                 if let Some(bd_rect) = self.last_ui.bottom_dock_rect
@@ -2547,19 +2724,13 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                         }
                         return;
                     }
-                    let doc_max_cols = ws
-                        .panes
-                        .get(pl.pane_idx)
-                        .and_then(|p| ws.doc(p.doc_id))
-                        .map_or(0.0, |d| d.buffer.max_line_bytes() as f32 + 8.0);
                     if let Some(pane) = ws.panes.get_mut(pl.pane_idx) {
                         let max_y = (pane.display_map.total_height_px() - (pl.rect.h as f64) * 0.5)
                             .max(0.0);
                         pane.scroll_y_px = (pane.scroll_y_px + dy).clamp(0.0, max_y);
 
-                        if !pl.live_markdown {
-                            let max_x =
-                                (doc_max_cols * metrics.cell_width_px - pl.rect.w * 0.5).max(0.0);
+                        let max_x = (pl.content_max_w - pl.visible_content_w).max(0.0);
+                        if max_x > 0.0 || pane.scroll_x_px > 0.0 {
                             pane.scroll_x_px = (pane.scroll_x_px + dx).clamp(0.0, max_x);
                         }
                         if let Some(ref win) = self.window {

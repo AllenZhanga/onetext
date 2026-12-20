@@ -136,6 +136,8 @@ pub struct Document {
     pub md_view_mode: MarkdownViewMode,
     /// Optional Section 6.2 preference: locally reveal raw Markdown delimiters on the active cursor line.
     pub md_reveal_active_line_syntax: bool,
+    /// Start rows of fenced `mermaid` blocks toggled from diagram view into editable source view.
+    pub md_expanded_mermaid_rows: Vec<u32>,
     pub view_kind: DocumentViewKind,
 
     undo_stack: Vec<UndoCheckpoint>,
@@ -275,6 +277,7 @@ impl Document {
             markdown,
             md_view_mode: MarkdownViewMode::LiveBlock,
             md_reveal_active_line_syntax: false,
+            md_expanded_mermaid_rows: Vec::new(),
             view_kind,
             undo_stack: Vec::with_capacity(if is_text { 64 } else { 0 }),
             redo_stack: Vec::new(),
@@ -629,9 +632,30 @@ impl Document {
         let snap = self.buffer.snapshot();
         self.syntax.apply_edit(single_edit, snap.rope(), ver);
         if self.is_markdown() {
-            self.markdown = Some(MarkdownDocument::parse(snap.rope(), ver));
+            let md = MarkdownDocument::parse(snap.rope(), ver);
+            self.md_expanded_mermaid_rows.retain(|&row| {
+                md.block_at_row(row).is_some_and(|b| {
+                    b.row_range.start == row && matches!(b.kind, MdBlockKind::CodeFence { .. })
+                })
+            });
+            self.markdown = Some(md);
         } else {
             self.markdown = None;
+            self.md_expanded_mermaid_rows.clear();
+        }
+    }
+
+    /// Toggles a `mermaid` fenced code block between native diagram rendering and raw editable source.
+    pub fn toggle_mermaid_source(&mut self, start_row: u32) {
+        if let Some(pos) = self
+            .md_expanded_mermaid_rows
+            .iter()
+            .position(|&r| r == start_row)
+        {
+            self.md_expanded_mermaid_rows.remove(pos);
+        } else {
+            self.md_expanded_mermaid_rows.push(start_row);
+            self.md_expanded_mermaid_rows.sort_unstable();
         }
     }
 
