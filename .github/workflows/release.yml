@@ -65,15 +65,16 @@ jobs:
       - name: Build Windows Setup.exe (Inno Setup)
         shell: pwsh
         run: |
+          $root = (Get-Location).Path
           $iss = @"
           [Setup]
           AppName=OneText
           AppVersion=0.2.0
           DefaultDirName={autopf}\OneText
           DefaultGroupName=OneText
-          OutputDir=dist
+          OutputDir=$root\dist
           OutputBaseFilename=OneText-0.2.0-windows-x86_64-setup
-          SetupIconFile=assets\icons\onetext.ico
+          SetupIconFile=$root\assets\icons\onetext.ico
           Compression=lzma2
           SolidCompression=yes
           ArchitecturesAllowed=x64compatible
@@ -81,8 +82,8 @@ jobs:
           PrivilegesRequiredOverridesAllowed=dialog
 
           [Files]
-          Source: "target\release\onetext.exe"; DestDir: "{app}"; Flags: ignoreversion
-          Source: "assets\icons\onetext.ico"; DestDir: "{app}"; Flags: ignoreversion
+          Source: "$root\target\release\onetext.exe"; DestDir: "{app}"; Flags: ignoreversion
+          Source: "$root\assets\icons\onetext.ico"; DestDir: "{app}"; Flags: ignoreversion
 
           [Icons]
           Name: "{group}\OneText"; Filename: "{app}\onetext.exe"; IconFilename: "{app}\onetext.ico"
