@@ -122,9 +122,24 @@ pub enum UiAction {
     NewUntitledTab,
     CycleMarkdownMode,
     ToggleMdSyntaxReveal,
+    ToggleSoftWrap,
     ToggleSplitPane,
     OpenFuzzyFinder,
     OpenInFileSearch,
+    OpenWorkspaceSearch,
+    FocusWorkspaceSearchField(onetext_workspace::SearchInputField),
+    ToggleWorkspaceSearchCase,
+    ReplaceAllInWorkspace,
+    JumpToWorkspaceSearchHit {
+        path: PathBuf,
+        row: u32,
+        byte_range: Range<usize>,
+    },
+    OpenOutlinePanel,
+    JumpToOutlineOffset {
+        row: u32,
+        byte_offset: usize,
+    },
     OpenProjectManager,
 
     // Project & File Tree operations
@@ -217,6 +232,7 @@ pub struct TelemetryHud {
     pub mouse_y: f32,
     pub dragging_block: Option<(usize, u32)>,
     pub overlay_menu: AppOverlayMenu,
+    pub software_renderer: bool,
 }
 
 #[derive(Clone, Debug, Default)]

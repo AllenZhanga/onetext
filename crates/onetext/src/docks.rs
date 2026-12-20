@@ -10,7 +10,8 @@
 
 use onetext_gpu::{QuadInstance, RenderLayer, Rgba, SceneBatch, TextShaper, TextStyle};
 use onetext_workspace::{
-    DockSlot, MAVEN_LIFECYCLE_GOALS, PanelDescriptor, TAB_SPACES, Workspace, discover_maven_modules,
+    DockSlot, MAVEN_LIFECYCLE_GOALS, PanelDescriptor, SearchInputField, TAB_SPACES, Workspace,
+    active_outline_index, classify_file_icon, discover_maven_modules, extract_document_outline,
 };
 
 use crate::icons::{VectorIcon, draw_icon};
@@ -261,6 +262,22 @@ pub fn render_extensible_left_panel(
             UiAction::OpenNativeTerminal(None),
             &mut out.hit_regions,
         ) - 6.0;
+    } else if active_id == "onetext.search" {
+        hdr_right_x = draw_pill_button(
+            layer,
+            shaper,
+            theme,
+            ui_style,
+            hdr_right_x,
+            (main_y + (hdr_h - 22.0) * 0.5).round(),
+            22.0,
+            "搜文件名",
+            false,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::OpenFuzzyFinder,
+            &mut out.hit_regions,
+        ) - 6.0;
     }
 
     shaper.shape_styled(
@@ -302,6 +319,22 @@ pub fn render_extensible_left_panel(
             ui_bold_style,
             panel_x,
             body_top,
+            main_y + main_h,
+            panel_w,
+            base_lh,
+            hud,
+            body_layer,
+            out,
+        ),
+        "onetext.outline" => render_outline_left_panel(
+            ws,
+            theme,
+            shaper,
+            ui_style,
+            ui_bold_style,
+            panel_x,
+            body_top,
+            main_y + main_h,
             panel_w,
             base_lh,
             hud,
@@ -861,76 +894,371 @@ fn render_search_left_panel(
     ui_bold: TextStyle,
     panel_x: f32,
     body_top: f32,
+    max_y: f32,
     panel_w: f32,
     base_lh: f32,
     hud: &TelemetryHud,
     layer: &mut RenderLayer,
     out: &mut FrameUiOutput,
 ) {
-    let cx = panel_x + 10.0;
-    let cw = (panel_w - 21.0).max(80.0);
-    let cy = body_top + 12.0;
+    let pad_x = panel_x + 8.0;
+    let content_w = (panel_w - 17.0).max(96.0);
+    let mut y = body_top + 8.0;
 
-    layer.bg_quads.push(QuadInstance::rounded(
-        cx,
-        cy,
-        cw,
-        134.0,
-        8.0,
-        Rgba::from_hex(0x161B26, 1.0),
-        1.0,
-        theme.border_hairline,
-    ));
-
-    let proj_n = ws.file_tree.projects().len();
-    let files_n = ws.file_tree.multi_project_files().len();
-    let summary = fit_text_ellipsis(
-        shaper,
-        &format!("已索引 {proj_n} 个项目 · {files_n} 个文件"),
-        ui_style,
-        cw - 20.0,
-    );
-    shaper.shape_styled(
-        &summary,
-        ui_style,
-        cx + 12.0,
-        cy + 10.0,
-        base_lh,
-        cx,
-        cx + cw - 8.0,
-        TAB_SPACES,
-        theme.fg_secondary,
-        &mut layer.mono_glyphs,
-        &mut layer.color_glyphs,
-    );
-
-    draw_full_width_btn(
+    // 1. Search Query Input Box + `Aa` Case-Sensitivity Toggle
+    let box_h = (base_lh + 10.0).round().max(28.0);
+    let aa_rx = draw_pill_button(
         layer,
         shaper,
         theme,
         ui_bold,
-        Rect::new(cx + 10.0, cy + 44.0, cw - 20.0, 28.0),
-        "模糊搜文件 (Ctrl+P)",
-        true,
+        pad_x + content_w,
+        y + 1.0,
+        box_h - 2.0,
+        "Aa",
+        ws.project_search.case_sensitive,
         hud.mouse_x,
         hud.mouse_y,
-        UiAction::OpenFuzzyFinder,
+        UiAction::ToggleWorkspaceSearchCase,
         &mut out.hit_regions,
-    );
+    ) - 5.0;
 
-    draw_full_width_btn(
+    let q_rect = Rect::new(pad_x, y, (aa_rx - pad_x).max(60.0), box_h);
+    let q_focused = ws.project_search.active_field == SearchInputField::Query;
+    layer.bg_quads.push(QuadInstance::rounded(
+        q_rect.x,
+        q_rect.y,
+        q_rect.w,
+        q_rect.h,
+        5.0,
+        theme.bg_input,
+        1.0,
+        if q_focused {
+            theme.accent_border
+        } else {
+            theme.border_hairline
+        },
+    ));
+    draw_icon(
+        layer,
+        VectorIcon::Search,
+        q_rect.x + 8.0,
+        (q_rect.y + (q_rect.h - 13.0) * 0.5).round(),
+        13.0,
+        if q_focused {
+            theme.accent
+        } else {
+            theme.fg_muted
+        },
+    );
+    let q_empty = ws.project_search.query.is_empty();
+    let q_text = if q_empty {
+        "全文搜索..."
+    } else {
+        ws.project_search.query.as_str()
+    };
+    let q_pen = shaper.shape_styled(
+        q_text,
+        ui_style,
+        q_rect.x + 25.0,
+        q_rect.y,
+        q_rect.h,
+        q_rect.x + 23.0,
+        q_rect.x + q_rect.w - 6.0,
+        TAB_SPACES,
+        if q_empty {
+            theme.fg_muted
+        } else {
+            theme.fg_primary
+        },
+        &mut layer.mono_glyphs,
+        &mut layer.color_glyphs,
+    );
+    if q_focused && hud.cursor_visible {
+        let cx = if q_empty { q_rect.x + 25.0 } else { q_pen };
+        if cx <= q_rect.x + q_rect.w - 5.0 {
+            let ch = (q_rect.h - 10.0).max(12.0);
+            layer.fg_quads.push(QuadInstance::solid(
+                cx.round(),
+                (q_rect.y + (q_rect.h - ch) * 0.5).round(),
+                2.0,
+                ch,
+                theme.accent,
+            ));
+        }
+    }
+    out.hit_regions.push((
+        q_rect,
+        UiAction::FocusWorkspaceSearchField(SearchInputField::Query),
+    ));
+    y += box_h + 6.0;
+
+    // 2. Replace Input Box + `全部替换` Action Pill
+    let rep_rx = draw_pill_button(
         layer,
         shaper,
         theme,
         ui_style,
-        Rect::new(cx + 10.0, cy + 80.0, cw - 20.0, 28.0),
-        "页内查找 (Ctrl+F)",
-        false,
+        pad_x + content_w,
+        y + 1.0,
+        box_h - 2.0,
+        "全部替换",
+        !ws.project_search.query.is_empty() && ws.project_search.total_matches > 0,
         hud.mouse_x,
         hud.mouse_y,
-        UiAction::OpenInFileSearch,
+        UiAction::ReplaceAllInWorkspace,
         &mut out.hit_regions,
+    ) - 5.0;
+
+    let r_rect = Rect::new(pad_x, y, (rep_rx - pad_x).max(60.0), box_h);
+    let r_focused = ws.project_search.active_field == SearchInputField::Replace;
+    layer.bg_quads.push(QuadInstance::rounded(
+        r_rect.x,
+        r_rect.y,
+        r_rect.w,
+        r_rect.h,
+        5.0,
+        theme.bg_input,
+        1.0,
+        if r_focused {
+            theme.accent_border
+        } else {
+            theme.border_hairline
+        },
+    ));
+    let r_empty = ws.project_search.replace_text.is_empty();
+    let r_text = if r_empty {
+        "替换为..."
+    } else {
+        ws.project_search.replace_text.as_str()
+    };
+    let r_pen = shaper.shape_styled(
+        r_text,
+        ui_style,
+        r_rect.x + 10.0,
+        r_rect.y,
+        r_rect.h,
+        r_rect.x + 8.0,
+        r_rect.x + r_rect.w - 6.0,
+        TAB_SPACES,
+        if r_empty {
+            theme.fg_muted
+        } else {
+            theme.fg_primary
+        },
+        &mut layer.mono_glyphs,
+        &mut layer.color_glyphs,
     );
+    if r_focused && hud.cursor_visible {
+        let cx = if r_empty { r_rect.x + 10.0 } else { r_pen };
+        if cx <= r_rect.x + r_rect.w - 5.0 {
+            let ch = (r_rect.h - 10.0).max(12.0);
+            layer.fg_quads.push(QuadInstance::solid(
+                cx.round(),
+                (r_rect.y + (r_rect.h - ch) * 0.5).round(),
+                2.0,
+                ch,
+                theme.accent,
+            ));
+        }
+    }
+    out.hit_regions.push((
+        r_rect,
+        UiAction::FocusWorkspaceSearchField(SearchInputField::Replace),
+    ));
+    y += box_h + 6.0;
+
+    // 3. Summary Header
+    let summary_raw = if ws.project_search.searching {
+        "正在检索项目文本...".to_string()
+    } else if ws.project_search.query.is_empty() {
+        let proj_n = ws.file_tree.projects().len();
+        let files_n = ws.file_tree.multi_project_files().len();
+        format!("已索引 {proj_n} 个项目 · {files_n} 个文件")
+    } else if ws.project_search.total_matches == 0 {
+        "未找到匹配结果".to_string()
+    } else {
+        format!(
+            "{} 处匹配 (分布在 {} 个文件)",
+            ws.project_search.total_matches, ws.project_search.files_matched
+        )
+    };
+    let summary_fit = fit_text_ellipsis(shaper, &summary_raw, ui_style, content_w - 4.0);
+    shaper.shape_styled(
+        &summary_fit,
+        ui_style,
+        pad_x + 2.0,
+        y,
+        base_lh,
+        pad_x,
+        pad_x + content_w,
+        TAB_SPACES,
+        theme.fg_muted,
+        &mut layer.mono_glyphs,
+        &mut layer.color_glyphs,
+    );
+    y += base_lh + 6.0;
+
+    layer.bg_quads.push(QuadInstance::solid(
+        panel_x + 6.0,
+        y - 2.0,
+        panel_w - 13.0,
+        1.0,
+        theme.border_hairline,
+    ));
+
+    // 4. Scrollable Search Results List
+    let results_top = y + 2.0;
+    let item_h = (base_lh * 2.18).round().max(44.0);
+    let mono_preview = TextStyle::mono((base_lh * 0.58).clamp(11.0, 14.5));
+    let mut ry = results_top - ws.project_search.scroll_y_px;
+
+    for hit in &ws.project_search.hits {
+        if ry + item_h < results_top {
+            ry += item_h + 3.0;
+            continue;
+        }
+        if ry > max_y - 4.0 {
+            break;
+        }
+
+        let item_r = Rect::new(pad_x - 2.0, ry, content_w + 4.0, item_h);
+        let hov = hud.mouse_y >= results_top && item_r.contains(hud.mouse_x, hud.mouse_y);
+        if hov {
+            layer.bg_quads.push(QuadInstance::rounded(
+                item_r.x,
+                item_r.y,
+                item_r.w,
+                item_r.h,
+                5.0,
+                theme.bg_hover,
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+        }
+
+        if item_r.y >= results_top - item_h * 0.6 {
+            let fkind = classify_file_icon(&hit.file_path);
+            draw_icon(
+                layer,
+                VectorIcon::FileType(fkind),
+                item_r.x + 6.0,
+                item_r.y + 4.0,
+                13.0,
+                theme.accent,
+            );
+
+            let line_tag = format!(":{}", hit.row + 1);
+            let tag_w =
+                shaper.x_offset_for_styled_byte(&line_tag, ui_style, line_tag.len(), TAB_SPACES);
+            let tag_x = item_r.x + item_r.w - tag_w - 6.0;
+            if item_r.y >= results_top - 4.0 {
+                shaper.shape_styled(
+                    &line_tag,
+                    ui_style,
+                    tag_x,
+                    item_r.y + 2.0,
+                    base_lh,
+                    item_r.x + 24.0,
+                    item_r.x + item_r.w - 4.0,
+                    TAB_SPACES,
+                    theme.fg_muted,
+                    &mut layer.mono_glyphs,
+                    &mut layer.color_glyphs,
+                );
+
+                let file_fit = fit_text_ellipsis(
+                    shaper,
+                    &hit.display_rel,
+                    ui_bold,
+                    (tag_x - (item_r.x + 23.0) - 4.0).max(24.0),
+                );
+                shaper.shape_styled(
+                    &file_fit,
+                    ui_bold,
+                    item_r.x + 23.0,
+                    item_r.y + 2.0,
+                    base_lh,
+                    item_r.x + 22.0,
+                    tag_x - 2.0,
+                    TAB_SPACES,
+                    if hov {
+                        theme.accent
+                    } else {
+                        theme.fg_primary
+                    },
+                    &mut layer.mono_glyphs,
+                    &mut layer.color_glyphs,
+                );
+            }
+
+            // Highlighted match span inside preview line
+            let prev_x = item_r.x + 12.0;
+            let prev_y = item_r.y + 2.0 + base_lh;
+            let prev_max_x = item_r.x + item_r.w - 6.0;
+            if prev_y >= results_top - 4.0 {
+                let mr = &hit.preview_match_range;
+                if mr.end <= hit.preview.len() && mr.start < mr.end {
+                    let ms_x = prev_x
+                        + shaper.x_offset_for_styled_byte(
+                            &hit.preview,
+                            mono_preview,
+                            mr.start,
+                            TAB_SPACES,
+                        );
+                    let me_x = prev_x
+                        + shaper.x_offset_for_styled_byte(
+                            &hit.preview,
+                            mono_preview,
+                            mr.end,
+                            TAB_SPACES,
+                        );
+                    let hs = ms_x.max(prev_x);
+                    let he = me_x.min(prev_max_x);
+                    if he > hs {
+                        layer.bg_quads.push(QuadInstance::rounded(
+                            hs - 1.0,
+                            prev_y + 1.0,
+                            he - hs + 2.0,
+                            (base_lh - 2.0).max(12.0),
+                            3.0,
+                            Rgba::from_hex(0xF59E0B, 0.30),
+                            0.0,
+                            Rgba::TRANSPARENT,
+                        ));
+                    }
+                }
+                shaper.shape_styled(
+                    &hit.preview,
+                    mono_preview,
+                    prev_x,
+                    prev_y,
+                    base_lh,
+                    prev_x - 2.0,
+                    prev_max_x,
+                    TAB_SPACES,
+                    theme.fg_secondary,
+                    &mut layer.mono_glyphs,
+                    &mut layer.color_glyphs,
+                );
+            }
+        }
+
+        if item_r.y + item_r.h > results_top {
+            let hy = item_r.y.max(results_top);
+            let hh = (item_r.y + item_r.h - hy).max(0.0);
+            out.hit_regions.push((
+                Rect::new(item_r.x, hy, item_r.w, hh),
+                UiAction::JumpToWorkspaceSearchHit {
+                    path: hit.file_path.clone(),
+                    row: hit.row,
+                    byte_range: hit.file_byte_range.clone(),
+                },
+            ));
+        }
+
+        ry += item_h + 3.0;
+    }
 }
 
 /// Renders the Bottom Panel Dock (`Ctrl+J`, below Center Editor Grid)
@@ -1519,62 +1847,205 @@ fn render_generic_plugin_view(
     );
 }
 
+/// Live Document Outline Panel (`onetext.outline`):
+/// Renders hierarchical Markdown headings (`H1..H6`) or code declarations (`fn`, `struct`, `impl`, `class`, `def`),
+/// highlights the active section containing the cursor, and jumps on click!
 #[allow(clippy::too_many_arguments)]
-fn draw_full_width_btn(
-    layer: &mut RenderLayer,
-    shaper: &mut TextShaper,
+fn render_outline_left_panel(
+    ws: &Workspace,
     theme: &Theme,
-    style: TextStyle,
-    rect: Rect,
-    label: &str,
-    active: bool,
-    mouse_x: f32,
-    mouse_y: f32,
-    action: UiAction,
-    hit_regions: &mut Vec<(Rect, UiAction)>,
+    shaper: &mut TextShaper,
+    ui_style: TextStyle,
+    ui_bold: TextStyle,
+    panel_x: f32,
+    body_top: f32,
+    max_y: f32,
+    panel_w: f32,
+    base_lh: f32,
+    hud: &TelemetryHud,
+    layer: &mut RenderLayer,
+    out: &mut FrameUiOutput,
 ) {
-    let hov = rect.contains(mouse_x, mouse_y);
-    layer.bg_quads.push(QuadInstance::rounded(
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        5.0,
-        if active {
-            if hov {
-                Rgba::from_hex(0x1E3F63, 1.0)
+    let pad_x = panel_x + 8.0;
+    let content_w = (panel_w - 17.0).max(88.0);
+
+    let Some(doc) = ws.active_doc() else {
+        return;
+    };
+
+    let items = extract_document_outline(doc);
+    if items.is_empty() {
+        let hint = if doc.is_markdown() {
+            "当前文档暂无标题 (输入 # 一级标题 生成大纲)"
+        } else if doc.is_text_editable() {
+            "当前文件暂未检出结构化函数或章节"
+        } else {
+            "当前标签页不支持文档大纲"
+        };
+        let fit = fit_text_ellipsis(shaper, hint, ui_style, content_w - 8.0);
+        shaper.shape_styled(
+            &fit,
+            ui_style,
+            pad_x + 4.0,
+            body_top + 12.0,
+            base_lh,
+            pad_x,
+            pad_x + content_w,
+            TAB_SPACES,
+            theme.fg_muted,
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+        return;
+    }
+
+    let cursor_row = doc.primary_head_point().row;
+    let active_idx = active_outline_index(&items, cursor_row);
+    let row_h = (base_lh * 1.24).round().max(25.0);
+    let badge_mono = TextStyle::mono((base_lh * 0.54).clamp(10.0, 13.0));
+    let mut y = body_top + 6.0 - ws.left_panel_scroll_y_px;
+
+    for (idx, item) in items.iter().enumerate() {
+        if y + row_h < body_top {
+            y += row_h + 2.0;
+            continue;
+        }
+        if y > max_y - 4.0 {
+            break;
+        }
+
+        let r = Rect::new(pad_x - 2.0, y, content_w + 4.0, row_h);
+        let hov = hud.mouse_y >= body_top && r.contains(hud.mouse_x, hud.mouse_y);
+        let is_cur = active_idx == Some(idx);
+
+        if is_cur || hov {
+            layer.bg_quads.push(QuadInstance::rounded(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                5.0,
+                if is_cur {
+                    theme.bg_selected
+                } else {
+                    theme.bg_hover
+                },
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+        }
+
+        if is_cur {
+            layer.fg_quads.push(QuadInstance::rounded(
+                r.x + 1.0,
+                r.y + 5.0,
+                2.5,
+                (r.h - 10.0).max(8.0),
+                1.2,
+                theme.accent,
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+        }
+
+        let indent = ((item.level.saturating_sub(1)).min(5) as f32) * 11.0;
+        let bx = r.x + 8.0 + indent;
+
+        let badge_w =
+            shaper.x_offset_for_styled_byte(item.badge, badge_mono, item.badge.len(), TAB_SPACES)
+                + 10.0;
+        let badge_h = (row_h - 8.0).clamp(15.0, 20.0);
+        let badge_y = (r.y + (row_h - badge_h) * 0.5).round();
+        let badge_col = match item.badge {
+            "H1" | "struct" | "class" | "trait" | "iface" => theme.accent,
+            "H2" | "impl" | "enum" | "mod" => theme.success,
+            "fn" | "def" => theme.warning,
+            _ => theme.fg_muted,
+        };
+
+        layer.bg_quads.push(QuadInstance::rounded(
+            bx,
+            badge_y,
+            badge_w,
+            badge_h,
+            4.0,
+            badge_col.with_alpha(0.15),
+            0.0,
+            Rgba::TRANSPARENT,
+        ));
+        shaper.shape_styled(
+            item.badge,
+            badge_mono,
+            bx + 5.0,
+            badge_y,
+            badge_h,
+            bx,
+            bx + badge_w,
+            TAB_SPACES,
+            badge_col,
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+
+        let tx = bx + badge_w + 7.0;
+        let line_lbl = format!(":{}", item.row + 1);
+        let lw = shaper.x_offset_for_styled_byte(&line_lbl, ui_style, line_lbl.len(), TAB_SPACES);
+        let rx_limit = (r.x + r.w - lw - 10.0).max(tx + 24.0);
+
+        let title_style = if item.level == 1 || is_cur {
+            ui_bold
+        } else {
+            ui_style
+        };
+        let title_fit = fit_text_ellipsis(shaper, &item.title, title_style, rx_limit - tx);
+        shaper.shape_styled(
+            &title_fit,
+            title_style,
+            tx,
+            r.y,
+            r.h,
+            tx - 1.0,
+            rx_limit,
+            TAB_SPACES,
+            if is_cur {
+                theme.accent
+            } else if item.level == 1 {
+                theme.fg_primary
             } else {
-                theme.accent_bg
-            }
-        } else if hov {
-            theme.bg_hover
-        } else {
-            theme.bg_titlebar
-        },
-        1.0,
-        if active {
-            theme.accent_border
-        } else {
-            theme.border_hairline
-        },
-    ));
-    let tw = shaper.x_offset_for_styled_byte(label, style, label.len(), TAB_SPACES);
-    shaper.shape_styled(
-        label,
-        style,
-        rect.x + ((rect.w - tw) * 0.5).max(8.0),
-        rect.y,
-        rect.h,
-        rect.x + 4.0,
-        rect.x + rect.w - 4.0,
-        TAB_SPACES,
-        if active || hov {
-            theme.accent
-        } else {
-            theme.fg_secondary
-        },
-        &mut layer.mono_glyphs,
-        &mut layer.color_glyphs,
-    );
-    hit_regions.push((rect, action));
+                theme.fg_secondary
+            },
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+
+        if r.x + r.w - lw - 6.0 > tx + 20.0 {
+            shaper.shape_styled(
+                &line_lbl,
+                ui_style,
+                r.x + r.w - lw - 6.0,
+                r.y,
+                r.h,
+                rx_limit,
+                r.x + r.w - 4.0,
+                TAB_SPACES,
+                theme.fg_muted,
+                &mut layer.mono_glyphs,
+                &mut layer.color_glyphs,
+            );
+        }
+
+        if r.y + r.h > body_top {
+            let hy = r.y.max(body_top);
+            let hh = (r.y + r.h - hy).max(0.0);
+            out.hit_regions.push((
+                Rect::new(r.x, hy, r.w, hh),
+                UiAction::JumpToOutlineOffset {
+                    row: item.row,
+                    byte_offset: item.byte_offset,
+                },
+            ));
+        }
+
+        y += row_h + 2.0;
+    }
 }

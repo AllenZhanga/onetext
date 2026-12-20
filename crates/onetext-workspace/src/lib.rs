@@ -8,9 +8,12 @@ mod extension;
 mod file_inspect;
 mod file_tree;
 mod finder;
+mod outline;
 mod plugins_host;
+mod project_search;
 
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use onetext_display_map::{DisplayMap, MarkdownViewMode};
@@ -30,9 +33,13 @@ pub use file_inspect::{
 };
 pub use file_tree::{FileTree, FlatTreeEntry, ProjectRoot};
 pub use finder::{FuzzyMatch, fuzzy_match_files, fuzzy_match_multi_projects};
+pub use outline::{OutlineItem, active_outline_index, extract_document_outline};
 pub use plugins_host::{
     DetectedTerminalEnv, MAVEN_LIFECYCLE_GOALS, MavenProjectModule, TerminalPluginHost,
     discover_maven_modules, resolve_maven_invocation,
+};
+pub use project_search::{
+    InMemoryDocOverlay, ProjectSearchHit, ProjectSearchState, SearchInputField, replace_all_in_text,
 };
 
 /// Resolves the cross-platform persistent user config directory for OneText
@@ -165,6 +172,8 @@ struct WorkspacePersistedState {
     selected_path: Option<PathBuf>,
     #[serde(default = "default_true")]
     sidebar_visible: bool,
+    #[serde(default = "default_true")]
+    soft_wrap: bool,
     #[serde(default)]
     docks: WorkbenchDockState,
     #[serde(default)]
@@ -195,9 +204,11 @@ pub struct Workspace {
     pub extensions: ExtensionRegistry,
     pub docks: WorkbenchDockState,
     pub terminal: TerminalPluginHost,
+    pub project_search: ProjectSearchState,
     pub sidebar_visible: bool,
     pub sidebar_width_px: f32,
     pub left_panel_scroll_y_px: f32,
+    pub soft_wrap: bool,
 
     documents: Vec<Document>,
     next_doc_seq: usize,
@@ -223,9 +234,11 @@ impl Workspace {
             extensions: ExtensionRegistry::new(config_dir),
             docks: WorkbenchDockState::default(),
             terminal: TerminalPluginHost::new(),
+            project_search: ProjectSearchState::new(),
             sidebar_visible: true,
             sidebar_width_px: 260.0,
             left_panel_scroll_y_px: 0.0,
+            soft_wrap: true,
             documents: Vec::new(),
             next_doc_seq: 1,
             tabs: Vec::new(),
@@ -1275,6 +1288,197 @@ impl Workspace {
     }
 
     // ========================================================================
+    // Multi-Project Full-Text Search & Replace (`Ctrl+Shift+F`) + Soft Wrap
+    // ========================================================================
+
+    pub fn toggle_soft_wrap(&mut self) {
+        self.soft_wrap = !self.soft_wrap;
+        self.status_notice = Some(if self.soft_wrap {
+            "自动软换行: 已开启 (Alt+Z)".into()
+        } else {
+            "自动软换行: 已关闭 (Alt+Z)".into()
+        });
+        self.persist_now();
+    }
+
+    pub fn collect_in_memory_overlays(&self) -> Vec<InMemoryDocOverlay> {
+        let mut out = Vec::new();
+        for doc in &self.documents {
+            if doc.is_text_editable()
+                && let Some(ref p) = doc.file_path
+            {
+                out.push(InMemoryDocOverlay {
+                    path: p.clone(),
+                    text: doc.buffer.to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Opens the Left `搜索` (`onetext.search`) panel, focuses the search query input,
+    /// pre-fills from a single-line editor selection if present, and launches async search.
+    pub fn open_workspace_search(&mut self) {
+        let prefill = self.active_doc().and_then(|d| {
+            if !d.is_text_editable() {
+                return None;
+            }
+            let snap = d.snapshot();
+            let r = d.primary().byte_range(&snap);
+            if r.is_empty() || r.len() > 160 {
+                return None;
+            }
+            let sel_txt = snap.slice_to_string(r);
+            (!sel_txt.contains('\n') && !sel_txt.contains('\r')).then_some(sel_txt)
+        });
+
+        self.sidebar_visible = true;
+        self.docks.active_left_panel = "onetext.search".into();
+        self.terminal.input_focused = false;
+        self.project_search.active_field = SearchInputField::Query;
+        if let Some(q) = prefill
+            && q != self.project_search.query
+        {
+            self.project_search.query = q;
+        }
+        self.trigger_workspace_search();
+        self.persist_now();
+    }
+
+    pub fn trigger_workspace_search(&mut self) {
+        let proj_count = self.file_tree.projects().len();
+        let files = self.file_tree.multi_project_files().to_vec();
+        let overlays = self.collect_in_memory_overlays();
+        self.project_search
+            .trigger_async_search(proj_count, files, overlays);
+    }
+
+    pub fn run_workspace_search_sync(&mut self) {
+        let proj_count = self.file_tree.projects().len();
+        let files = self.file_tree.multi_project_files().to_vec();
+        let overlays = self.collect_in_memory_overlays();
+        self.project_search
+            .run_search_sync(proj_count, &files, &overlays);
+    }
+
+    pub fn jump_to_search_hit(
+        &mut self,
+        file_path: PathBuf,
+        row: u32,
+        file_byte_range: Range<usize>,
+    ) {
+        if let Err(e) = self.open_or_focus_file(file_path) {
+            self.status_notice = Some(e);
+            return;
+        }
+        if let Some(doc) = self.active_doc_mut()
+            && doc.is_text_editable()
+        {
+            let snap = doc.snapshot();
+            let len = snap.len();
+            let mut s = file_byte_range.start.min(len);
+            let mut e = file_byte_range.end.min(len).max(s);
+            let text_check = doc.buffer.to_string();
+            while s > 0 && !text_check.is_char_boundary(s) {
+                s -= 1;
+            }
+            while e < text_check.len() && !text_check.is_char_boundary(e) {
+                e += 1;
+            }
+            if s < e {
+                doc.set_single_selection(s, e);
+            } else {
+                let lr = snap.line_range(row.min(snap.line_count().saturating_sub(1)));
+                doc.set_single_cursor(lr.start);
+            }
+        }
+    }
+
+    /// Replaces all matches of `project_search.query` with `project_search.replace_text`
+    /// across open buffers (preserving `Ctrl+Z` Undo!) and workspace files on disk.
+    pub fn replace_all_across_workspace(&mut self) -> usize {
+        let query = self.project_search.query.clone();
+        if query.is_empty() {
+            return 0;
+        }
+        let replacement = self.project_search.replace_text.clone();
+        let case_sensitive = self.project_search.case_sensitive;
+
+        let mut total_replaced = 0usize;
+        let mut files_changed = 0usize;
+        let mut handled_paths = std::collections::HashSet::new();
+
+        // 1. Replace inside open editable documents via Undo-able Rope edit!
+        for doc in &mut self.documents {
+            if !doc.is_text_editable() {
+                continue;
+            }
+            let old_text = doc.buffer.to_string();
+            let (new_text, count) =
+                replace_all_in_text(&old_text, &query, &replacement, case_sensitive);
+            if count > 0 {
+                let was_clean_disk_file = !doc.dirty && doc.file_path.is_some();
+                doc.select_all();
+                doc.insert_text(&new_text);
+                doc.set_single_cursor(0);
+                if was_clean_disk_file {
+                    let _ = doc.save_to_disk();
+                }
+                total_replaced += count;
+                files_changed += 1;
+            }
+            if let Some(ref p) = doc.file_path {
+                handled_paths.insert(p.clone());
+            }
+        }
+
+        // 2. Replace across remaining workspace files on disk atomically
+        let files = self.file_tree.multi_project_files().to_vec();
+        for (_, _, path) in files {
+            if handled_paths.contains(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_DIRECT_OPEN_BYTES {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if bytes[..bytes.len().min(4096)].contains(&0) {
+                continue;
+            }
+            let Ok(old_text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let (new_text, count) =
+                replace_all_in_text(&old_text, &query, &replacement, case_sensitive);
+            if count > 0 {
+                let tmp = path.with_extension("onetext_rep_tmp");
+                if fs::write(&tmp, new_text.as_bytes()).is_ok() {
+                    if fs::rename(&tmp, &path).is_err() {
+                        let _ = fs::write(&path, new_text.as_bytes());
+                        let _ = fs::remove_file(&tmp);
+                    }
+                    total_replaced += count;
+                    files_changed += 1;
+                }
+            }
+        }
+
+        self.run_workspace_search_sync();
+        self.status_notice = Some(if total_replaced > 0 {
+            format!("已在 {files_changed} 个文件中替换 {total_replaced} 处")
+        } else {
+            "未找到可替换的匹配项".into()
+        });
+        self.persist_now();
+        total_replaced
+    }
+
+    // ========================================================================
     // Multi-Project & Hot-Exit Session Persistence (Atomic Disk Cache)
     // ========================================================================
 
@@ -1320,6 +1524,7 @@ impl Workspace {
             expanded_dirs: self.file_tree.expanded_dirs_list(),
             selected_path: self.file_tree.selected_path.clone(),
             sidebar_visible: self.sidebar_visible,
+            soft_wrap: self.soft_wrap,
             docks: self.docks.clone(),
             active_tab_idx,
             tabs,
@@ -1346,6 +1551,7 @@ impl Workspace {
         {
             let _ = state.version;
             self.sidebar_visible = state.sidebar_visible;
+            self.soft_wrap = state.soft_wrap;
             self.docks = state.docks;
             self.file_tree.restore_cached_state(
                 state.projects,
@@ -1839,6 +2045,76 @@ mod tests {
             assert!(!host.running);
             assert!(host.output_lines.iter().any(|l| l.contains("已终止当前运行命令")));
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspace_fulltext_search_replace_outline_and_soft_wrap_persistence() {
+        let tmp = std::env::temp_dir().join(format!(
+            "onetext_stage_a_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let proj = tmp.join("demo-proj");
+        let cfg = tmp.join("cfg");
+        fs::create_dir_all(&proj).unwrap();
+
+        let md_path = proj.join("guide.md");
+        let rs_path = proj.join("engine.rs");
+        fs::write(
+            &md_path,
+            "# 架构总览\nOneText Token alpha\n```rust\n# 伪标题不应进入大纲\npub fn inner() {}\n```\n## 核心模块\nOneText TOKEN beta\n",
+        )
+        .unwrap();
+        fs::write(
+            &rs_path,
+            "pub struct Engine {\n    id: usize,\n}\n\nimpl Engine {\n    pub fn run_token(&self) {}\n}\n",
+        )
+        .unwrap();
+
+        let mut ws = Workspace::bootstrap(Some(&proj), Some(&cfg));
+        assert!(ws.soft_wrap);
+        ws.toggle_soft_wrap();
+        assert!(!ws.soft_wrap);
+
+        // 1. Markdown & Code Outline extraction
+        ws.open_or_focus_file(md_path.clone()).unwrap();
+        let md_outline = extract_document_outline(ws.active_doc().unwrap());
+        assert_eq!(md_outline.len(), 2);
+        assert_eq!(md_outline[0].badge, "H1");
+        assert_eq!(md_outline[0].title, "架构总览");
+        assert_eq!(md_outline[1].badge, "H2");
+        assert_eq!(md_outline[1].title, "核心模块");
+        assert_eq!(active_outline_index(&md_outline, 7), Some(1));
+
+        ws.open_or_focus_file(rs_path.clone()).unwrap();
+        let rs_outline = extract_document_outline(ws.active_doc().unwrap());
+        assert!(rs_outline.iter().any(|i| i.badge == "struct" && i.title == "Engine"));
+        assert!(rs_outline.iter().any(|i| i.badge == "fn" && i.title == "run_token"));
+
+        // 2. Unsaved in-memory buffer edit is immediately searchable via overlay!
+        ws.active_doc_mut().unwrap().insert_text("// unsaved TOKEN_GAMMA\n");
+        ws.project_search.query = "token".into();
+        ws.project_search.case_sensitive = false;
+        ws.run_workspace_search_sync();
+        assert_eq!(ws.project_search.files_matched, 2);
+        assert_eq!(ws.project_search.total_matches, 4);
+
+        // 3. Replace All updates both open buffer (with Undo!) and disk files
+        ws.project_search.replace_text = "MARKER".into();
+        let replaced = ws.replace_all_across_workspace();
+        assert_eq!(replaced, 4);
+        assert!(fs::read_to_string(&md_path).unwrap().contains("OneText MARKER beta"));
+        assert!(ws.active_doc().unwrap().buffer.to_string().contains("MARKER_GAMMA"));
+
+        // Open document supports `Ctrl+Z` undo of workspace replace!
+        ws.active_doc_mut().unwrap().undo();
+        assert!(ws.active_doc().unwrap().buffer.to_string().contains("TOKEN_GAMMA"));
+
+        // 4. `soft_wrap` setting persists across restart
+        let ws2 = Workspace::bootstrap(None, Some(&cfg));
+        assert!(!ws2.soft_wrap);
 
         let _ = fs::remove_dir_all(&tmp);
     }

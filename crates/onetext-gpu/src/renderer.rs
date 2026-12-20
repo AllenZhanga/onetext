@@ -51,13 +51,28 @@ impl DynamicInstanceBuffer {
     }
 }
 
-/// Diagnostic metadata from GPU initialization.
+/// Diagnostic metadata from GPU / software-fallback initialization.
 #[derive(Clone, Debug)]
 pub struct GpuInitInfo {
     pub adapter_name: String,
     pub backend: wgpu::Backend,
+    pub device_type: wgpu::DeviceType,
+    pub is_software: bool,
     pub pipeline_cache_supported: bool,
     pub pipeline_cache_disk_hit: bool,
+}
+
+fn is_software_adapter_info(info: &wgpu::AdapterInfo) -> bool {
+    if info.device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let lower = info.name.to_ascii_lowercase();
+    lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+        || lower.contains("softpipe")
+        || lower.contains("swiftshader")
+        || lower.contains("basic render")
+        || lower.contains("warp")
 }
 
 /// Cached GPU bitmap metadata for embedded Markdown images (`![alt](path)`).
@@ -109,10 +124,9 @@ pub struct PrewarmedGpu {
 /// Minimal 3-pipeline batch `wgpu` rendering engine (`QuadPipeline`, `GlyphPipeline`, `ImagePipeline`)
 /// with hardware scissor compositing layers, Markdown image cache, and disk `PipelineCache`.
 pub struct GpuRenderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    target: RenderTarget,
-    init_info: GpuInitInfo,
+    // IMPORTANT DROP ORDER: All pipelines, textures, buffers, and `target` (`wgpu::Surface`)
+    // MUST be declared BEFORE `queue` and `device` so OpenGL/EGL & Wayland surfaces are destroyed
+    // while the EGL context and device are still alive (prevents exit SIGSEGV on Mesa EGL/llvmpipe!).
     pipeline_cache: Option<wgpu::PipelineCache>,
     pipeline_cache_path: PathBuf,
     pipeline_cache_persisted: bool,
@@ -146,6 +160,11 @@ pub struct GpuRenderer {
     scratch_color_glyphs: Vec<GlyphInstance>,
     scratch_images: Vec<(u32, ImageInstance)>,
     scratch_layer_slices: Vec<LayerSliceOffsets>,
+
+    target: RenderTarget,
+    init_info: GpuInitInfo,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
 }
 
 impl GpuRenderer {
@@ -164,6 +183,29 @@ impl GpuRenderer {
         }
     }
 
+    /// Power preference defaults to `LowPower` so dual-GPU laptops (Intel/AMD iGPU + discrete GPU)
+    /// stay cool and battery-friendly on the integrated GPU, while single-dGPU desktops still use
+    /// their hardware discrete GPU (`DiscreteGpu` > `Cpu`). Override via `ONETEXT_GPU_POWER=high`.
+    pub fn preferred_power_preference() -> wgpu::PowerPreference {
+        match std::env::var("ONETEXT_GPU_POWER")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "high" | "discrete" | "dgpu" => wgpu::PowerPreference::HighPerformance,
+            "none" | "default" => wgpu::PowerPreference::None,
+            _ => wgpu::PowerPreference::LowPower,
+        }
+    }
+
+    fn renderer_override() -> Option<String> {
+        std::env::var("ONETEXT_RENDERER")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+    }
+
     pub fn create_instance(backends: wgpu::Backends) -> wgpu::Instance {
         let flags = if std::env::var_os("ONETEXT_GPU_VALIDATION").is_some() {
             wgpu::InstanceFlags::default()
@@ -178,12 +220,21 @@ impl GpuRenderer {
     }
 
     pub fn prewarm_device() -> Option<PrewarmedGpu> {
+        // Defer to `new_windowed` / `new_headless` when an explicit backend/software override is active
+        if Self::renderer_override().is_some() {
+            return None;
+        }
         let instance = Self::create_instance(Self::primary_backends());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+            power_preference: Self::preferred_power_preference(),
             compatible_surface: None,
             force_fallback_adapter: false,
         }))?;
+        // If primary backend without surface only found a CPU adapter (e.g. lavapipe while VirGL OpenGL exists),
+        // let `new_windowed` check `Backends::all()` with the real window surface first!
+        if is_software_adapter_info(&adapter.get_info()) {
+            return None;
+        }
 
         let mut required_features = wgpu::Features::empty();
         if adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
@@ -226,17 +277,11 @@ impl GpuRenderer {
         {
             (surf, pw.adapter, Some((pw.device, pw.queue)))
         } else {
-            let mut instance = Self::create_instance(Self::primary_backends());
-            let (surf, ad) = match Self::try_surface_and_adapter(&instance, Arc::clone(&window)) {
-                Ok(pair) => pair,
-                Err(_) => {
-                    instance = Self::create_instance(wgpu::Backends::all());
-                    Self::try_surface_and_adapter(&instance, window)?
-                }
-            };
+            let (surf, ad) = Self::select_windowed_surface_and_adapter(window)?;
             (surf, ad, None)
         };
 
+        let is_software = is_software_adapter_info(&adapter.get_info());
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -246,7 +291,11 @@ impl GpuRenderer {
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| "Surface reported zero supported texture formats".to_string())?;
 
-        let present_mode = if !vsync
+        // On CPU software rasterizers (WARP / lavapipe / llvmpipe), strictly enforce VSync (`AutoVsync`)
+        // and single-frame latency so idle/typing frames never spin CPU cores or bloat swapchain RAM!
+        let present_mode = if is_software {
+            wgpu::PresentMode::AutoVsync
+        } else if !vsync
             && caps
                 .present_modes
                 .contains(&wgpu::PresentMode::Immediate)
@@ -270,7 +319,7 @@ impl GpuRenderer {
             width,
             height,
             present_mode,
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: if is_software { 1 } else { 2 },
             alpha_mode,
             view_formats: vec![],
         };
@@ -292,23 +341,7 @@ impl GpuRenderer {
     }
 
     pub fn new_headless(width: u32, height: u32, cache_dir: &Path) -> Result<Self, String> {
-        let mut instance = Self::create_instance(Self::primary_backends());
-        let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        })) {
-            Some(a) => a,
-            None => {
-                instance = Self::create_instance(wgpu::Backends::all());
-                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
-                }))
-                .ok_or_else(|| "No headless wgpu Adapter available".to_string())?
-            }
-        };
+        let adapter = Self::select_headless_adapter()?;
 
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let w = width.max(1);
@@ -342,19 +375,165 @@ impl GpuRenderer {
         Ok(renderer)
     }
 
+    /// 4-Tier Windowed Adapter Cascade:
+    /// 1. Native Hardware (`Vulkan` / `DX12` / `Metal`) — Discrete or Integrated GPU
+    /// 2. All Hardware/Virtual (`OpenGL / GLES`) — VMware SVGA3D, QEMU VirGL, VirtualBox, legacy iGPUs
+    /// 3. Primary Software Fallback (`force_fallback_adapter: true`) — Windows WARP / Linux lavapipe
+    /// 4. Universal Software Fallback (`Backends::all()` + enumerate CPU adapters) — Mesa llvmpipe / softpipe
+    fn select_windowed_surface_and_adapter(
+        window: Arc<Window>,
+    ) -> Result<(wgpu::Surface<'static>, wgpu::Adapter), String> {
+        let power = Self::preferred_power_preference();
+        let override_mode = Self::renderer_override();
+
+        if matches!(override_mode.as_deref(), Some("software" | "cpu" | "sw")) {
+            for backends in [Self::primary_backends(), wgpu::Backends::all(), wgpu::Backends::GL] {
+                let inst = Self::create_instance(backends);
+                if let Ok(surf) = inst.create_surface(Arc::clone(&window)) {
+                    for cand in inst.enumerate_adapters(backends) {
+                        if is_software_adapter_info(&cand.get_info())
+                            && !surf.get_capabilities(&cand).formats.is_empty()
+                        {
+                            return Ok((surf, cand));
+                        }
+                    }
+                    if let Some(ad) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::LowPower,
+                        compatible_surface: Some(&surf),
+                        force_fallback_adapter: true,
+                    })) && !surf.get_capabilities(&ad).formats.is_empty()
+                    {
+                        return Ok((surf, ad));
+                    }
+                }
+            }
+        }
+
+        let explicit_backends = match override_mode.as_deref() {
+            Some("gl" | "opengl" | "gles") => Some(wgpu::Backends::GL),
+            Some("vulkan" | "vk") => Some(wgpu::Backends::VULKAN),
+            Some("dx12" | "d3d12") => Some(wgpu::Backends::DX12),
+            Some("metal" | "mtl") => Some(wgpu::Backends::METAL),
+            _ => None,
+        };
+
+        let tiers: &[(wgpu::Backends, bool)] = if let Some(b) = explicit_backends {
+            // Try hardware on requested backend, then software fallback on requested backend, then universal fallback
+            &[
+                (b, false),
+                (b, true),
+                (wgpu::Backends::all(), false),
+                (wgpu::Backends::all(), true),
+            ]
+        } else {
+            &[
+                (Self::primary_backends(), false),
+                (wgpu::Backends::all(), false),
+                (Self::primary_backends(), true),
+                (wgpu::Backends::all(), true),
+            ]
+        };
+
+        let mut deferred_cpu_pair: Option<(wgpu::Surface<'static>, wgpu::Adapter)> = None;
+        for &(backends, fallback) in tiers {
+            let inst = Self::create_instance(backends);
+            if let Ok((surf, ad)) = Self::try_surface_and_adapter(&inst, Arc::clone(&window), power, fallback) {
+                // If Tier 1 (Vulkan) only yielded a CPU adapter (e.g. lavapipe) before Tier 2 (OpenGL VirGL) ran,
+                // stash it and check Tier 2 for a real/virtual GPU first!
+                if !fallback && backends == Self::primary_backends() && is_software_adapter_info(&ad.get_info()) {
+                    if deferred_cpu_pair.is_none() {
+                        deferred_cpu_pair = Some((surf, ad));
+                    }
+                    continue;
+                }
+                return Ok((surf, ad));
+            }
+        }
+        if let Some(pair) = deferred_cpu_pair {
+            return Ok(pair);
+        }
+
+        // Final exhaustive adapter enumeration across all compiled backends (catches Mesa llvmpipe GLX/EGL)
+        let inst = Self::create_instance(wgpu::Backends::all());
+        if let Ok(surf) = inst.create_surface(window) {
+            for cand in inst.enumerate_adapters(wgpu::Backends::all()) {
+                if !surf.get_capabilities(&cand).formats.is_empty() {
+                    return Ok((surf, cand));
+                }
+            }
+        }
+
+        Err(
+            "未检测到可用的 GPU 或软件光栅化驱动 (Vulkan / DX12 / Metal / OpenGL llvmpipe / WARP)"
+                .to_string(),
+        )
+    }
+
+    fn select_headless_adapter() -> Result<wgpu::Adapter, String> {
+        let power = Self::preferred_power_preference();
+        let override_mode = Self::renderer_override();
+
+        if matches!(override_mode.as_deref(), Some("software" | "cpu" | "sw")) {
+            for backends in [Self::primary_backends(), wgpu::Backends::all(), wgpu::Backends::GL] {
+                let inst = Self::create_instance(backends);
+                for cand in inst.enumerate_adapters(backends) {
+                    if is_software_adapter_info(&cand.get_info()) {
+                        return Ok(cand);
+                    }
+                }
+                if let Some(ad) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: true,
+                })) {
+                    return Ok(ad);
+                }
+            }
+        }
+
+        let tiers = [
+            (Self::primary_backends(), false),
+            (wgpu::Backends::all(), false),
+            (Self::primary_backends(), true),
+            (wgpu::Backends::all(), true),
+        ];
+        for (backends, fallback) in tiers {
+            let inst = Self::create_instance(backends);
+            if let Some(ad) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: power,
+                compatible_surface: None,
+                force_fallback_adapter: fallback,
+            })) {
+                return Ok(ad);
+            }
+        }
+
+        let inst = Self::create_instance(wgpu::Backends::all());
+        if let Some(ad) = inst.enumerate_adapters(wgpu::Backends::all()).into_iter().next() {
+            return Ok(ad);
+        }
+
+        Err("No headless GPU or CPU software fallback adapter available".to_string())
+    }
+
     fn try_surface_and_adapter(
         instance: &wgpu::Instance,
         window: Arc<Window>,
+        power_preference: wgpu::PowerPreference,
+        force_fallback_adapter: bool,
     ) -> Result<(wgpu::Surface<'static>, wgpu::Adapter), String> {
         let surface = instance
             .create_surface(window)
             .map_err(|e| format!("create_surface failed: {e}"))?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+            power_preference,
             compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
+            force_fallback_adapter,
         }))
         .ok_or_else(|| "No compatible GPU adapter found".to_string())?;
+        if surface.get_capabilities(&adapter).formats.is_empty() {
+            return Err("Surface reported empty formats for adapter".to_string());
+        }
         Ok((surface, adapter))
     }
 
@@ -661,9 +840,12 @@ impl GpuRenderer {
             DynamicInstanceBuffer::new(&device, "onetext_color_glyph_vbo", 8 * 1024);
         let image_buf = DynamicInstanceBuffer::new(&device, "onetext_image_vbo", 4 * 1024);
 
+        let is_software = is_software_adapter_info(&info);
         let init_info = GpuInitInfo {
             adapter_name: info.name,
             backend: info.backend,
+            device_type: info.device_type,
+            is_software,
             pipeline_cache_supported: pipeline_cache.is_some(),
             pipeline_cache_disk_hit: disk_hit,
         };
@@ -714,6 +896,15 @@ impl GpuRenderer {
         match &self.target {
             RenderTarget::Windowed { config, .. } => (config.width, config.height),
             RenderTarget::Headless { width, height, .. } => (*width, *height),
+        }
+    }
+
+    /// Force-reconfigures the windowed swapchain surface (used on `SurfaceError::Lost | Outdated`
+    /// after VM/RDP reconnect, display sleep wake-up, or Wayland compositor reconfigure).
+    pub fn reconfigure_surface(&mut self) {
+        if let RenderTarget::Windowed { surface, config } = &self.target {
+            surface.configure(&self.device, config);
+            self.update_viewport_uniform(config.width, config.height);
         }
     }
 
@@ -771,8 +962,9 @@ impl GpuRenderer {
             }
         };
 
-        let capped = if decoded.width() > 2048 || decoded.height() > 2048 {
-            decoded.thumbnail(2048, 2048)
+        let max_dim = self.device.limits().max_texture_dimension_2d.clamp(256, 2048);
+        let capped = if decoded.width() > max_dim || decoded.height() > max_dim {
+            decoded.thumbnail(max_dim, max_dim)
         } else {
             decoded
         };

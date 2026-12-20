@@ -239,7 +239,10 @@ pub fn run_headless_gpu_benchmark(file_path: Option<&Path>) -> Result<(), String
         .map_or((0, 0), |d| (d.buffer.len(), d.buffer.line_count()));
 
     println!("=== OneText M1 + M2 Full Workspace & Markdown GPU Benchmark (1920x1080) ===");
-    println!("GPU Adapter          : {} ({:?})", info.adapter_name, info.backend);
+    println!(
+        "GPU Adapter          : {} ({:?}, {:?}, software={})",
+        info.adapter_name, info.backend, info.device_type, info.is_software
+    );
     println!(
         "PipelineCache        : supported={}, disk_hit={}",
         info.pipeline_cache_supported, info.pipeline_cache_disk_hit

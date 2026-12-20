@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use onetext_display_map::compute_line_wrap_ranges;
 use onetext_gpu::{
     FontSet, GpuRenderer, PrewarmedGpu, SceneBatch, TextShaper, TextStyle, default_cache_dir, wgpu,
 };
@@ -29,7 +30,8 @@ use onetext_markdown::{
 };
 use onetext_rope::Point;
 use onetext_workspace::{
-    TAB_SPACES, Workspace, WorkspaceModal, default_config_dir, resolve_maven_invocation,
+    SearchInputField, TAB_SPACES, Workspace, WorkspaceModal, default_config_dir,
+    resolve_maven_invocation,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
@@ -119,8 +121,9 @@ struct OneTextApp {
     event_proxy: EventLoopProxy<AppUserEvent>,
     boot_payload: ParallelBootPayload,
 
-    window: Option<Arc<Window>>,
+    // `renderer` MUST precede `window` so `wgpu::Surface` drops before the native Wayland/X11 window!
     renderer: Option<GpuRenderer>,
+    window: Option<Arc<Window>>,
     shaper: Option<TextShaper>,
     workspace: Option<Workspace>,
     scene_builder: WorkspaceSceneBuilder,
@@ -249,9 +252,10 @@ impl OneTextApp {
             return;
         };
 
-        // Non-blocking checks for external file tree or background terminal / syntax updates
+        // Non-blocking checks for external file tree, background terminal, or async workspace search updates
         let _ = ws.file_tree.poll_fs_changes();
         let _ = ws.terminal.poll_output();
+        let _ = ws.project_search.poll_results();
 
         let frame_t0 = Instant::now();
         let (vw, vh) = renderer.viewport_size();
@@ -273,6 +277,7 @@ impl OneTextApp {
                 .as_ref()
                 .map(|d| (d.block_idx, d.drop_target_row)),
             overlay_menu: self.overlay_menu.clone(),
+            software_renderer: renderer.init_info().is_software,
         };
 
         let ui_out =
@@ -284,6 +289,7 @@ impl OneTextApp {
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 let sz = window.inner_size();
                 renderer.resize(sz.width, sz.height);
+                renderer.reconfigure_surface();
                 let _ = renderer.render_frame(shaper, &self.scene_batch, false);
             }
             Err(wgpu::SurfaceError::OutOfMemory) => {
@@ -325,7 +331,10 @@ impl OneTextApp {
                 let info = renderer.init_info();
                 let mem = current_memory_stats();
                 println!("=== OneText M1+M2 Native Window Cold-Start Report ===");
-                println!("Adapter              : {} ({:?})", info.adapter_name, info.backend);
+                println!(
+                    "Adapter              : {} ({:?}, {:?}, software={})",
+                    info.adapter_name, info.backend, info.device_type, info.is_software
+                );
                 println!("PipelineCache Hit    : {}", info.pipeline_cache_disk_hit);
                 println!("Cold-Start TTFF      : {:.2} ms", ttff);
                 println!("First Frame Render   : {} µs", self.last_frame_us);
@@ -357,20 +366,42 @@ impl OneTextApp {
         };
 
         let doc_id = ws.panes[p_idx].doc_id;
-        let Some((pt, line_vis_col)) = ws.doc(doc_id).map(|d| {
+        let Some((pt, line_str)) = ws.doc(doc_id).map(|d| {
             let pt = d.primary_head_point();
             let mut line = String::new();
             d.buffer.write_line(pt.row, &mut line);
-            let vc = TextShaper::visual_column_at_byte(&line, pt.column as usize, TAB_SPACES) as f32;
-            (pt, vc)
+            (pt, line)
         }) else {
             return;
         };
+        let line_vis_col =
+            TextShaper::visual_column_at_byte(&line_str, pt.column as usize, TAB_SPACES) as f32;
 
         let pane = &mut ws.panes[p_idx];
         let rm = pane.display_map.row_metrics(pt.row);
-        let top = rm.top_y_px;
-        let bottom = top + (rm.height_px as f64);
+        let unit_h = rm.unit_line_height_px.max(1.0) as f64;
+        let (top, bottom) = if rm.wrapped_lines > 1 && rm.wrap_max_cols > 0 {
+            let mut segs = Vec::with_capacity(8);
+            compute_line_wrap_ranges(
+                &line_str,
+                0,
+                rm.wrap_max_cols as usize,
+                TAB_SPACES,
+                &mut segs,
+            );
+            let col_b = pt.column as usize;
+            let mut sub_idx = 0usize;
+            for (si, sr) in segs.iter().enumerate() {
+                if col_b < sr.end || si + 1 == segs.len() {
+                    sub_idx = si;
+                    break;
+                }
+            }
+            let t = rm.top_y_px + (sub_idx as f64) * unit_h;
+            (t, t + unit_h)
+        } else {
+            (rm.top_y_px, rm.top_y_px + (rm.height_px as f64))
+        };
         let margin_y = (shaper.metrics().line_height_px as f64) * 1.5;
         let view_h = pane_layout.rect.h as f64;
 
@@ -382,7 +413,7 @@ impl OneTextApp {
             pane.scroll_y_px = (bottom + margin_y - view_h).max(0.0);
         }
 
-        if pane_layout.live_markdown {
+        if pane_layout.live_markdown || ws.soft_wrap {
             pane.scroll_x_px = 0.0;
         } else {
             let cx = line_vis_col * shaper.metrics().cell_width_px;
@@ -531,7 +562,14 @@ impl OneTextApp {
                 ws.persist_now();
             }
             UiAction::SelectLeftActivity(panel_id) => {
+                ws.left_panel_scroll_y_px = 0.0;
                 ws.select_left_activity(&panel_id);
+                if ws.sidebar_visible && ws.docks.active_left_panel == "onetext.search" {
+                    ws.terminal.input_focused = false;
+                    ws.project_search.active_field = SearchInputField::Query;
+                } else {
+                    ws.project_search.active_field = SearchInputField::None;
+                }
             }
             UiAction::ToggleBottomDock => {
                 ws.toggle_bottom_dock();
@@ -565,6 +603,7 @@ impl OneTextApp {
                 ws.launch_native_terminal(dir_opt);
             }
             UiAction::FocusTerminalInput => {
+                ws.project_search.active_field = SearchInputField::None;
                 ws.terminal.input_focused = true;
             }
             UiAction::SubmitTerminalCommand => {
@@ -603,6 +642,9 @@ impl OneTextApp {
                     doc.md_reveal_active_line_syntax = !doc.md_reveal_active_line_syntax;
                 }
             }
+            UiAction::ToggleSoftWrap => {
+                ws.toggle_soft_wrap();
+            }
             UiAction::ToggleSplitPane => {
                 ws.toggle_split_pane();
             }
@@ -616,6 +658,49 @@ impl OneTextApp {
                 ws.modal = WorkspaceModal::InFileSearch {
                     query: String::new(),
                 };
+            }
+            UiAction::OpenWorkspaceSearch => {
+                ws.modal = WorkspaceModal::None;
+                ws.open_workspace_search();
+            }
+            UiAction::FocusWorkspaceSearchField(field) => {
+                ws.terminal.input_focused = false;
+                ws.project_search.active_field = field;
+            }
+            UiAction::ToggleWorkspaceSearchCase => {
+                ws.project_search.case_sensitive = !ws.project_search.case_sensitive;
+                ws.trigger_workspace_search();
+            }
+            UiAction::ReplaceAllInWorkspace => {
+                ws.replace_all_across_workspace();
+            }
+            UiAction::JumpToWorkspaceSearchHit {
+                path,
+                row,
+                byte_range,
+            } => {
+                ws.project_search.active_field = SearchInputField::None;
+                ws.jump_to_search_hit(path, row, byte_range);
+                self.update_window_title();
+                self.ensure_active_cursor_visible();
+            }
+            UiAction::OpenOutlinePanel => {
+                ws.left_panel_scroll_y_px = 0.0;
+                ws.project_search.active_field = SearchInputField::None;
+                ws.sidebar_visible = true;
+                ws.docks.active_left_panel = "onetext.outline".into();
+                ws.persist_now();
+            }
+            UiAction::JumpToOutlineOffset { row, byte_offset } => {
+                let _ = row;
+                ws.project_search.active_field = SearchInputField::None;
+                if let Some(doc) = ws.active_doc_mut()
+                    && doc.is_text_editable()
+                {
+                    let clamped = byte_offset.min(doc.buffer.len());
+                    doc.set_single_cursor(clamped);
+                }
+                self.ensure_active_cursor_visible();
             }
             UiAction::OpenProjectManager => {
                 ws.prompt_project_manager();
@@ -891,7 +976,8 @@ impl OneTextApp {
         let snap = doc.snapshot();
 
         let rel_y = (py - pane_layout.rect.y).max(0.0) as f64 + pane.scroll_y_px;
-        let (row, _) = pane.display_map.row_at_pixel_y(rel_y);
+        let (row, sub_y_off) = pane.display_map.row_at_pixel_y(rel_y);
+        let rm = pane.display_map.row_metrics(row);
         let line_range = snap.line_range(row);
         let line = snap.slice_to_string(line_range.clone());
 
@@ -901,12 +987,28 @@ impl OneTextApp {
         if !pane_layout.live_markdown {
             let rel_x = (px - base_origin_x).max(0.0);
             let vis_col = rel_x / shaper.metrics().cell_width_px.max(1.0);
+            if rm.wrapped_lines > 1 && rm.wrap_max_cols > 0 {
+                let mut segs = Vec::with_capacity(8);
+                compute_line_wrap_ranges(&line, 0, rm.wrap_max_cols as usize, TAB_SPACES, &mut segs);
+                let sub_idx = ((sub_y_off / rm.unit_line_height_px.max(1.0)).floor() as usize)
+                    .min(segs.len().saturating_sub(1));
+                let seg_r = &segs[sub_idx];
+                let seg_slice = &line[seg_r.clone()];
+                let mut byte_in_seg =
+                    TextShaper::byte_at_visual_column(seg_slice, vis_col, TAB_SPACES);
+                if sub_idx + 1 < segs.len() && byte_in_seg >= seg_slice.len() && !seg_slice.is_empty() {
+                    byte_in_seg = seg_slice
+                        .char_indices()
+                        .next_back()
+                        .map_or(0, |(idx, _)| idx);
+                }
+                return Some(line_range.start + seg_r.start + byte_in_seg);
+            }
             let byte_col = TextShaper::byte_at_visual_column(&line, vis_col, TAB_SPACES);
             return Some(snap.point_to_offset(Point::new(row, byte_col as u32)));
         }
 
-        // Live Block Markdown proportional & syntax-hidden hit-testing
-        let rm = pane.display_map.row_metrics(row);
+        // Live Block Markdown proportional, syntax-hidden & soft-wrapped hit-testing
         let base_font_px = shaper.metrics().font_size_px;
         let cell_w = shaper.metrics().cell_width_px;
         let row_font_px = (base_font_px * rm.font_scale).round();
@@ -923,6 +1025,27 @@ impl OneTextApp {
                 MdBlockKind::CodeFence { .. } => {
                     let code_style = TextStyle::mono((base_font_px * 0.94).round());
                     let card_x = pane_layout.rect.x + pane_layout.gutter_w + 18.0;
+                    if rm.wrapped_lines > 1 && rm.wrap_max_cols > 0 {
+                        let mut segs = Vec::with_capacity(8);
+                        compute_line_wrap_ranges(
+                            &line,
+                            0,
+                            rm.wrap_max_cols as usize,
+                            TAB_SPACES,
+                            &mut segs,
+                        );
+                        let sub_idx = ((sub_y_off / rm.unit_line_height_px.max(1.0)).floor()
+                            as usize)
+                            .min(segs.len().saturating_sub(1));
+                        let seg_r = &segs[sub_idx];
+                        let local_b = shaper.byte_at_styled_x(
+                            &line[seg_r.clone()],
+                            code_style,
+                            (px - card_x).max(0.0),
+                            TAB_SPACES,
+                        );
+                        return Some(line_range.start + seg_r.start + local_b);
+                    }
                     let local_b =
                         shaper.byte_at_styled_x(&line, code_style, (px - card_x).max(0.0), TAB_SPACES);
                     return Some(line_range.start + local_b);
@@ -973,12 +1096,34 @@ impl OneTextApp {
         }
 
         let runs = parse_inline_runs(&line, content_start, reveal_raw);
+        let mut segs = Vec::with_capacity(8);
+        if rm.wrapped_lines > 1 && rm.wrap_max_cols > 0 {
+            compute_line_wrap_ranges(
+                &line,
+                content_start,
+                rm.wrap_max_cols as usize,
+                TAB_SPACES,
+                &mut segs,
+            );
+        } else {
+            let cs = content_start.min(line.len());
+            segs.push(cs..line.len());
+        }
+        let sub_idx = ((sub_y_off / rm.unit_line_height_px.max(1.0)).floor() as usize)
+            .min(segs.len().saturating_sub(1));
+        let seg_r = &segs[sub_idx];
+
         if runs.is_empty() || px <= pen_x {
-            return Some(line_range.start + content_start.min(line.len()));
+            return Some(line_range.start + seg_r.start.min(line.len()));
         }
 
         for run in &runs {
-            let slice = &line[run.line_byte_range.clone()];
+            let ov_s = run.line_byte_range.start.max(seg_r.start);
+            let ov_e = run.line_byte_range.end.min(seg_r.end);
+            if ov_s >= ov_e {
+                continue;
+            }
+            let slice = &line[ov_s..ov_e];
             let st = match run.style {
                 InlineStyle::Bold => TextStyle::sans(row_font_px, true, base_row_style.italic),
                 InlineStyle::Italic => TextStyle::sans(row_font_px, base_row_style.bold, true),
@@ -992,16 +1137,24 @@ impl OneTextApp {
             let w = shaper.x_offset_for_styled_byte(slice, st, slice.len(), TAB_SPACES);
             if px <= pen_x + w {
                 let sub_b = shaper.byte_at_styled_x(slice, st, (px - pen_x).max(0.0), TAB_SPACES);
-                return Some(line_range.start + run.line_byte_range.start + sub_b);
+                return Some(line_range.start + ov_s + sub_b);
             }
-            pen_x += w + if matches!(run.style, InlineStyle::InlineCode) {
-                3.0
-            } else {
-                0.0
-            };
+            pen_x += w
+                + if matches!(run.style, InlineStyle::InlineCode) {
+                    3.0
+                } else {
+                    0.0
+                };
         }
 
-        Some(line_range.end)
+        if sub_idx + 1 < segs.len() && seg_r.end > seg_r.start {
+            let last_ch_start = line[seg_r.clone()]
+                .char_indices()
+                .next_back()
+                .map_or(seg_r.start, |(idx, _)| seg_r.start + idx);
+            return Some(line_range.start + last_ch_start);
+        }
+        Some(line_range.start + seg_r.end.min(line.len()))
     }
 
     fn handle_modal_key_input(&mut self, event: &winit::event::KeyEvent) -> bool {
@@ -1338,6 +1491,23 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                         return;
                     }
 
+                    if ws.project_search.is_input_focused()
+                        && ws.sidebar_visible
+                        && ws.docks.active_left_panel == "onetext.search"
+                    {
+                        if let Ime::Commit(text) = ime {
+                            let is_q = ws.project_search.active_field == SearchInputField::Query;
+                            if let Some(buf) = ws.project_search.active_input_mut() {
+                                buf.push_str(&text);
+                            }
+                            if is_q {
+                                ws.trigger_workspace_search();
+                            }
+                            self.note_user_activity();
+                        }
+                        return;
+                    }
+
                     if ws.terminal.input_focused && ws.docks.bottom_visible {
                         if let Ime::Commit(text) = ime {
                             ws.terminal.input_line.push_str(&text);
@@ -1403,20 +1573,25 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                         }
                         "f" | "F" => {
                             if let Some(ref mut ws) = self.workspace {
-                                let seed = ws
-                                    .active_doc()
-                                    .and_then(|d| {
-                                        let snap = d.snapshot();
-                                        let r = d.primary().byte_range(&snap);
-                                        if !r.is_empty() && r.len() <= 64 {
-                                            let s = snap.slice_to_string(r);
-                                            (!s.contains('\n')).then_some(s)
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .unwrap_or_default();
-                                ws.modal = WorkspaceModal::InFileSearch { query: seed };
+                                if shift {
+                                    ws.modal = WorkspaceModal::None;
+                                    ws.open_workspace_search();
+                                } else {
+                                    let seed = ws
+                                        .active_doc()
+                                        .and_then(|d| {
+                                            let snap = d.snapshot();
+                                            let r = d.primary().byte_range(&snap);
+                                            if !r.is_empty() && r.len() <= 64 {
+                                                let s = snap.slice_to_string(r);
+                                                (!s.contains('\n')).then_some(s)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or_default();
+                                    ws.modal = WorkspaceModal::InFileSearch { query: seed };
+                                }
                                 self.note_user_activity();
                             }
                             return;
@@ -1437,6 +1612,77 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                 // Route input to active modal if open
                 if self.handle_modal_key_input(&event) {
                     return;
+                }
+
+                // Route input to Left `搜索` (`Ctrl+Shift+F`) full-text search/replace inputs when focused
+                if !primary_mod
+                    && !alt
+                    && let Some(ref mut ws) = self.workspace
+                    && ws.project_search.is_input_focused()
+                    && ws.sidebar_visible
+                    && ws.docks.active_left_panel == "onetext.search"
+                {
+                    match event.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            ws.project_search.active_field = SearchInputField::None;
+                            self.note_user_activity();
+                            return;
+                        }
+                        Key::Named(NamedKey::Tab) => {
+                            ws.project_search.active_field = match ws.project_search.active_field {
+                                SearchInputField::Query => SearchInputField::Replace,
+                                _ => SearchInputField::Query,
+                            };
+                            self.note_user_activity();
+                            return;
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            if ws.project_search.active_field == SearchInputField::Replace {
+                                ws.replace_all_across_workspace();
+                            } else if let Some(first) = ws.project_search.hits.first().cloned() {
+                                ws.jump_to_search_hit(
+                                    first.file_path,
+                                    first.row,
+                                    first.file_byte_range,
+                                );
+                                self.update_window_title();
+                                self.ensure_active_cursor_visible();
+                            } else {
+                                ws.trigger_workspace_search();
+                            }
+                            self.note_user_activity();
+                            return;
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            let is_q = ws.project_search.active_field == SearchInputField::Query;
+                            if let Some(buf) = ws.project_search.active_input_mut() {
+                                buf.pop();
+                            }
+                            if is_q {
+                                ws.trigger_workspace_search();
+                            }
+                            self.note_user_activity();
+                            return;
+                        }
+                        _ => {
+                            if let Some(ref txt) = event.text {
+                                let clean: String =
+                                    txt.chars().filter(|&c| c >= ' ' && c != '\u{7f}').collect();
+                                if !clean.is_empty() {
+                                    let is_q =
+                                        ws.project_search.active_field == SearchInputField::Query;
+                                    if let Some(buf) = ws.project_search.active_input_mut() {
+                                        buf.push_str(&clean);
+                                    }
+                                    if is_q {
+                                        ws.trigger_workspace_search();
+                                    }
+                                    self.note_user_activity();
+                                    return;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Route input to Bottom `Terminal` command bar when focused (unless Ctrl/Alt shortcut)
@@ -1528,17 +1774,28 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                     }
                 }
 
-                // `Alt + B` toggles sidebar unambiguously anywhere
+                // `Alt + B` toggles sidebar, `Alt + Z` toggles Soft Wrap unambiguously anywhere
                 if alt
                     && !primary_mod
                     && let Key::Character(ref ch) = event.logical_key
-                    && matches!(ch.as_str(), "b" | "B")
                 {
-                    if let Some(ref mut ws) = self.workspace {
-                        ws.sidebar_visible = !ws.sidebar_visible;
-                        self.note_user_activity();
+                    match ch.as_str() {
+                        "b" | "B" => {
+                            if let Some(ref mut ws) = self.workspace {
+                                ws.sidebar_visible = !ws.sidebar_visible;
+                                self.note_user_activity();
+                            }
+                            return;
+                        }
+                        "z" | "Z" => {
+                            if let Some(ref mut ws) = self.workspace {
+                                ws.toggle_soft_wrap();
+                                self.note_user_activity();
+                            }
+                            return;
+                        }
+                        _ => {}
                     }
-                    return;
                 }
 
                 // `F2` renames selected explorer item
@@ -1601,7 +1858,24 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                             }
                             "v" | "V" => {
                                 if let Some(ref mut ws) = self.workspace {
-                                    if ws.terminal.input_focused && ws.docks.bottom_visible {
+                                    if ws.project_search.is_input_focused()
+                                        && ws.sidebar_visible
+                                        && ws.docks.active_left_panel == "onetext.search"
+                                    {
+                                        let (txt, _) = ws.clipboard.get_text();
+                                        let clean: String = txt
+                                            .chars()
+                                            .filter(|&c| c >= ' ' && c != '\u{7f}')
+                                            .collect();
+                                        let is_q =
+                                            ws.project_search.active_field == SearchInputField::Query;
+                                        if let Some(buf) = ws.project_search.active_input_mut() {
+                                            buf.push_str(&clean);
+                                        }
+                                        if is_q {
+                                            ws.trigger_workspace_search();
+                                        }
+                                    } else if ws.terminal.input_focused && ws.docks.bottom_visible {
                                         let (txt, _) = ws.clipboard.get_text();
                                         let clean: String = txt
                                             .chars()
@@ -1750,7 +2024,15 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                                 }
                             }
                             "o" | "O" => {
-                                if shift {
+                                if alt {
+                                    if let Some(ref mut ws) = self.workspace {
+                                        ws.left_panel_scroll_y_px = 0.0;
+                                        ws.project_search.active_field = SearchInputField::None;
+                                        ws.sidebar_visible = true;
+                                        ws.docks.active_left_panel = "onetext.outline".into();
+                                        ws.persist_now();
+                                    }
+                                } else if shift {
                                     if let Some(ref mut ws) = self.workspace {
                                         ws.prompt_project_manager();
                                     }
@@ -2071,6 +2353,7 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                             ws.active_pane = pl.pane_idx;
                             ws.slash_menu = None;
                             ws.terminal.input_focused = false;
+                            ws.project_search.active_field = SearchInputField::None;
                         }
                         if pl.is_text_editor
                             && let Some(off) = self.screen_pos_to_doc_offset(pl, mx, my)
@@ -2214,12 +2497,21 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                         if let Some(ref win) = self.window {
                             win.request_redraw();
                         }
+                    } else if ws.docks.active_left_panel == "onetext.search" {
+                        let max_sc = ((ws.project_search.hits.len() as f32) * 48.0
+                            - sb_rect.h * 0.4)
+                            .max(0.0);
+                        ws.project_search.scroll_y_px =
+                            (ws.project_search.scroll_y_px + dy as f32).clamp(0.0, max_sc);
+                        if let Some(ref win) = self.window {
+                            win.request_redraw();
+                        }
                     } else if matches!(
                         ws.docks.active_left_panel.as_str(),
-                        "onetext.maven" | "onetext.extensions"
+                        "onetext.outline" | "onetext.maven" | "onetext.extensions"
                     ) {
                         ws.left_panel_scroll_y_px =
-                            (ws.left_panel_scroll_y_px + dy as f32).clamp(0.0, 1200.0);
+                            (ws.left_panel_scroll_y_px + dy as f32).clamp(0.0, 2400.0);
                         if let Some(ref win) = self.window {
                             win.request_redraw();
                         }
@@ -2283,6 +2575,15 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(ref mut ws) = self.workspace {
+            ws.persist_now();
+        }
+        // Drop GPU renderer & swapchain surface BEFORE winit closes the Wayland/X11 display connection!
+        self.renderer = None;
+        self.window = None;
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.pending_quit {
             event_loop.exit();
@@ -2290,16 +2591,18 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
         }
         let now = Instant::now();
 
-        // Stream live background command output into the bottom `Terminal` dock
+        // Stream live background command output or async workspace search results
         if let Some(ref mut ws) = self.workspace {
-            if ws.terminal.poll_output()
+            let term_updated = ws.terminal.poll_output();
+            let search_updated = ws.project_search.poll_results();
+            if (term_updated || search_updated)
                 && let Some(ref win) = self.window
             {
                 win.request_redraw();
             }
-            if ws.terminal.running {
+            if ws.terminal.running || ws.project_search.searching {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
-                    now + Duration::from_millis(45),
+                    now + Duration::from_millis(35),
                 ));
                 return;
             }

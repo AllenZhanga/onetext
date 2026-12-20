@@ -93,6 +93,12 @@ pub enum LanguageId {
     Shell,
     Sql,
     Yaml,
+    Mermaid,
+    Html,
+    Css,
+    Java,
+    Diff,
+    Latex,
 }
 
 impl LanguageId {
@@ -134,9 +140,15 @@ impl LanguageId {
             "go" | "golang" => Some(Self::Go),
             "c" | "h" => Some(Self::C),
             "cc" | "cpp" | "cxx" | "hpp" => Some(Self::Cpp),
-            "sh" | "bash" | "zsh" | "shell" => Some(Self::Shell),
+            "sh" | "bash" | "zsh" | "shell" | "dockerfile" | "makefile" => Some(Self::Shell),
             "sql" => Some(Self::Sql),
             "yml" | "yaml" => Some(Self::Yaml),
+            "mermaid" | "mmd" => Some(Self::Mermaid),
+            "html" | "htm" | "xml" | "svg" => Some(Self::Html),
+            "css" | "scss" | "less" => Some(Self::Css),
+            "java" | "kt" | "kotlin" | "cs" | "csharp" | "swift" | "dart" => Some(Self::Java),
+            "diff" | "patch" => Some(Self::Diff),
+            "tex" | "latex" | "math" => Some(Self::Latex),
             _ => None,
         }
     }
@@ -157,6 +169,12 @@ impl LanguageId {
             Self::Shell => "Shell",
             Self::Sql => "SQL",
             Self::Yaml => "YAML",
+            Self::Mermaid => "Mermaid",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
+            Self::Java => "Java",
+            Self::Diff => "Diff",
+            Self::Latex => "LaTeX",
         }
     }
 
@@ -167,10 +185,14 @@ impl LanguageId {
             | Self::TypeScript
             | Self::Go
             | Self::C
-            | Self::Cpp => Some("//"),
+            | Self::Cpp
+            | Self::Java
+            | Self::Css => Some("//"),
             Self::Toml | Self::Python | Self::Shell | Self::Yaml => Some("#"),
             Self::Sql => Some("--"),
-            Self::PlainText | Self::Markdown | Self::Json => None,
+            Self::Mermaid => Some("%%"),
+            Self::Latex => Some("%"),
+            Self::PlainText | Self::Markdown | Self::Json | Self::Html | Self::Diff => None,
         }
     }
 
@@ -674,9 +696,28 @@ pub fn highlight_snippet_lexical(
     base_offset: usize,
     out: &mut Vec<HighlightSpan>,
 ) {
-    if lang == LanguageId::Markdown {
-        highlight_markdown_lexical(text, base_offset, out);
-        return;
+    match lang {
+        LanguageId::Markdown => {
+            highlight_markdown_lexical(text, base_offset, out);
+            return;
+        }
+        LanguageId::Diff => {
+            highlight_diff_lexical(text, base_offset, out);
+            return;
+        }
+        LanguageId::Mermaid => {
+            highlight_mermaid_lexical(text, base_offset, out);
+            return;
+        }
+        LanguageId::Latex => {
+            highlight_latex_lexical(text, base_offset, out);
+            return;
+        }
+        LanguageId::Html => {
+            highlight_html_lexical(text, base_offset, out);
+            return;
+        }
+        _ => {}
     }
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -872,6 +913,295 @@ fn highlight_markdown_lexical(text: &str, base_offset: usize, out: &mut Vec<High
     }
 }
 
+fn highlight_diff_lexical(text: &str, base_offset: usize, out: &mut Vec<HighlightSpan>) {
+    let mut line_start = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let abs_s = base_offset + line_start;
+        let abs_e = abs_s + line.len();
+        if line.starts_with("@@") {
+            out.push(HighlightSpan {
+                range: abs_s..abs_e,
+                kind: TokenKind::Macro,
+            });
+        } else if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") {
+            out.push(HighlightSpan {
+                range: abs_s..abs_e,
+                kind: TokenKind::Keyword,
+            });
+        } else if line.starts_with('+') {
+            out.push(HighlightSpan {
+                range: abs_s..abs_e,
+                kind: TokenKind::String,
+            });
+        } else if line.starts_with('-') {
+            out.push(HighlightSpan {
+                range: abs_s..abs_e,
+                kind: TokenKind::Boolean,
+            });
+        }
+        line_start += raw_line.len();
+    }
+}
+
+fn highlight_mermaid_lexical(text: &str, base_offset: usize, out: &mut Vec<HighlightSpan>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // `%%` comment
+        if b == b'%' && i + 1 < len && bytes[i + 1] == b'%' {
+            let end = memchr::memchr(b'\n', &bytes[i..]).map_or(len, |rel| i + rel);
+            out.push(HighlightSpan {
+                range: (base_offset + i)..(base_offset + end),
+                kind: TokenKind::Comment,
+            });
+            i = end;
+            continue;
+        }
+        // Quoted strings
+        if b == b'"' {
+            let mut end = i + 1;
+            while end < len && bytes[end] != b'"' && bytes[end] != b'\n' {
+                if bytes[end] == b'\\' {
+                    let step = text[end + 1..].chars().next().map_or(0, char::len_utf8);
+                    end = (end + 1 + step).min(len);
+                    continue;
+                }
+                end += 1;
+            }
+            if end < len && bytes[end] == b'"' {
+                end += 1;
+            }
+            out.push(HighlightSpan {
+                range: (base_offset + i)..(base_offset + end),
+                kind: TokenKind::String,
+            });
+            i = end;
+            continue;
+        }
+        // Mermaid arrows (`<-->`, `-.->`, `-->>`, `->>`, `-->`, `==>`, `---`, `--)`, `-)`)
+        const ARROWS: &[&[u8]] = &[
+            b"<-->", b"-.->", b"-->>", b"->>", b"-->", b"==>", b"---", b"--)", b"-)", b"->",
+            b"--x", b"-x",
+        ];
+        if let Some(arr) = ARROWS
+            .iter()
+            .find(|a| i + a.len() <= len && &bytes[i..i + a.len()] == **a)
+        {
+            out.push(HighlightSpan {
+                range: (base_offset + i)..(base_offset + i + arr.len()),
+                kind: TokenKind::Operator,
+            });
+            i += arr.len();
+            continue;
+        }
+        // Identifiers & Mermaid keywords
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let mut end = i + 1;
+            while end < len
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+            {
+                // Stop before an arrow like `A-->B`
+                if bytes[end] == b'-'
+                    && ARROWS
+                        .iter()
+                        .any(|a| end + a.len() <= len && bytes[end..end + a.len()] == **a)
+                {
+                    break;
+                }
+                end += 1;
+            }
+            let word = &text[i..end];
+            let kind = match word {
+                "flowchart" | "graph" | "subgraph" | "end" | "sequenceDiagram"
+                | "stateDiagram" | "stateDiagram-v2" | "participant" | "actor" | "classDef"
+                | "style" | "TD" | "TB" | "BT" | "LR" | "RL" => TokenKind::Keyword,
+                "Note" | "over" | "alt" | "else" | "opt" | "loop" | "as" => {
+                    TokenKind::ControlFlow
+                }
+                _ => TokenKind::Plain,
+            };
+            if kind != TokenKind::Plain {
+                out.push(HighlightSpan {
+                    range: (base_offset + i)..(base_offset + end),
+                    kind,
+                });
+            }
+            i = end;
+            continue;
+        }
+        let step = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+}
+
+fn highlight_latex_lexical(text: &str, base_offset: usize, out: &mut Vec<HighlightSpan>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'%' {
+            let end = memchr::memchr(b'\n', &bytes[i..]).map_or(len, |rel| i + rel);
+            out.push(HighlightSpan {
+                range: (base_offset + i)..(base_offset + end),
+                kind: TokenKind::Comment,
+            });
+            i = end;
+            continue;
+        }
+        if b == b'\\' {
+            let mut end = i + 1;
+            if end < len && bytes[end].is_ascii_alphabetic() {
+                while end < len && bytes[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+            } else if end < len {
+                let step = text[end..].chars().next().map_or(1, char::len_utf8);
+                end = (end + step).min(len);
+            }
+            out.push(HighlightSpan {
+                range: (base_offset + i)..(base_offset + end),
+                kind: TokenKind::Macro,
+            });
+            i = end;
+            continue;
+        }
+        if matches!(b, b'$' | b'{' | b'}' | b'^' | b'_') {
+            out.push(HighlightSpan {
+                range: (base_offset + i)..(base_offset + i + 1),
+                kind: TokenKind::Operator,
+            });
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let mut end = i + 1;
+            while end < len && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                end += 1;
+            }
+            out.push(HighlightSpan {
+                range: (base_offset + i)..(base_offset + end),
+                kind: TokenKind::Number,
+            });
+            i = end;
+            continue;
+        }
+        let step = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+}
+
+fn highlight_html_lexical(text: &str, base_offset: usize, out: &mut Vec<HighlightSpan>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // HTML comment `<!-- ... -->`
+        if i + 4 <= len && &bytes[i..i + 4] == b"<!--" {
+            let end = memchr::memmem::find(&bytes[i + 4..], b"-->")
+                .map_or(len, |rel| i + 4 + rel + 3);
+            out.push(HighlightSpan {
+                range: (base_offset + i)..(base_offset + end),
+                kind: TokenKind::Comment,
+            });
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'<' {
+            let tag_start = i;
+            let mut p = i + 1;
+            if p < len && (bytes[p] == b'/' || bytes[p] == b'!' || bytes[p] == b'?') {
+                p += 1;
+            }
+            let name_start = p;
+            while p < len
+                && (bytes[p].is_ascii_alphanumeric()
+                    || bytes[p] == b'-'
+                    || bytes[p] == b'_'
+                    || bytes[p] == b':')
+            {
+                p += 1;
+            }
+            if p > name_start {
+                out.push(HighlightSpan {
+                    range: (base_offset + tag_start)..(base_offset + p),
+                    kind: TokenKind::Keyword,
+                });
+                // Scan attributes until `>`
+                while p < len && bytes[p] != b'>' && bytes[p] != b'\n' {
+                    if bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                        continue;
+                    }
+                    if bytes[p] == b'/' && p + 1 < len && bytes[p + 1] == b'>' {
+                        out.push(HighlightSpan {
+                            range: (base_offset + p)..(base_offset + p + 2),
+                            kind: TokenKind::Keyword,
+                        });
+                        p += 2;
+                        break;
+                    }
+                    if bytes[p] == b'"' || bytes[p] == b'\'' {
+                        let q = bytes[p];
+                        let s = p;
+                        p += 1;
+                        while p < len && bytes[p] != q && bytes[p] != b'\n' {
+                            p += 1;
+                        }
+                        if p < len && bytes[p] == q {
+                            p += 1;
+                        }
+                        out.push(HighlightSpan {
+                            range: (base_offset + s)..(base_offset + p),
+                            kind: TokenKind::String,
+                        });
+                        continue;
+                    }
+                    if bytes[p].is_ascii_alphabetic() || bytes[p] == b'-' || bytes[p] == b'_' {
+                        let s = p;
+                        while p < len
+                            && (bytes[p].is_ascii_alphanumeric()
+                                || bytes[p] == b'-'
+                                || bytes[p] == b'_'
+                                || bytes[p] == b':')
+                        {
+                            p += 1;
+                        }
+                        out.push(HighlightSpan {
+                            range: (base_offset + s)..(base_offset + p),
+                            kind: TokenKind::Property,
+                        });
+                        continue;
+                    }
+                    let step = text[p..].chars().next().map_or(1, char::len_utf8);
+                    p += step;
+                }
+                if p < len && bytes[p] == b'>' {
+                    out.push(HighlightSpan {
+                        range: (base_offset + p)..(base_offset + p + 1),
+                        kind: TokenKind::Keyword,
+                    });
+                    p += 1;
+                }
+                i = p;
+                continue;
+            }
+        }
+        let step = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+}
+
 fn is_control_keyword(_lang: LanguageId, w: &str) -> bool {
     matches!(
         w,
@@ -1037,5 +1367,38 @@ mod tests {
         tdoc.highlight_range(&toml, 0..toml.len(), &mut spans);
         assert!(spans.iter().any(|s| s.kind == TokenKind::Property));
         assert!(spans.iter().any(|s| s.kind == TokenKind::String));
+    }
+
+    #[test]
+    fn mermaid_diff_latex_and_html_lexical_highlight() {
+        let mut spans = Vec::new();
+
+        let mmd = "flowchart LR\n    %% comment\n    A[\"Start\"] --> B\n";
+        highlight_snippet_lexical(LanguageId::Mermaid, mmd, 0, &mut spans);
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Keyword && &mmd[s.range.clone()] == "flowchart"));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Comment));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::String && &mmd[s.range.clone()] == "\"Start\""));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Operator && &mmd[s.range.clone()] == "-->"));
+
+        spans.clear();
+        let diff = "@@ -1,2 +1,2 @@\n-old\n+new\n";
+        highlight_snippet_lexical(LanguageId::Diff, diff, 0, &mut spans);
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Macro));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Boolean && &diff[s.range.clone()] == "-old"));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::String && &diff[s.range.clone()] == "+new"));
+
+        spans.clear();
+        let tex = "\\frac{a}{b} % ratio\n";
+        highlight_snippet_lexical(LanguageId::Latex, tex, 0, &mut spans);
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Macro && &tex[s.range.clone()] == "\\frac"));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Operator));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Comment));
+
+        spans.clear();
+        let html = "<div class=\"card\">hi</div>";
+        highlight_snippet_lexical(LanguageId::Html, html, 0, &mut spans);
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Keyword && &html[s.range.clone()] == "<div"));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Property && &html[s.range.clone()] == "class"));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::String && &html[s.range.clone()] == "\"card\""));
     }
 }

@@ -2,7 +2,7 @@ use std::fmt::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use onetext_display_map::MarkdownViewMode;
+use onetext_display_map::{MarkdownViewMode, compute_line_wrap_ranges};
 use onetext_gpu::{
     FontFamily, GpuRenderer, ImageDraw, ImageInstance, QuadInstance, RenderLayer, Rgba,
     SceneBatch, TextShaper, TextStyle,
@@ -37,6 +37,7 @@ pub struct WorkspaceSceneBuilder {
     hud_scratch: String,
     spans_scratch: Vec<HighlightSpan>,
     fence_spans_scratch: Vec<HighlightSpan>,
+    wrap_scratch: Vec<Range<usize>>,
 }
 
 impl Default for WorkspaceSceneBuilder {
@@ -54,6 +55,7 @@ impl WorkspaceSceneBuilder {
             hud_scratch: String::with_capacity(256),
             spans_scratch: Vec::with_capacity(512),
             fence_spans_scratch: Vec::with_capacity(256),
+            wrap_scratch: Vec::with_capacity(16),
         }
     }
 
@@ -207,27 +209,53 @@ impl WorkspaceSceneBuilder {
                 .doc(doc_id)
                 .is_some_and(|d| d.is_markdown() && md_mode == MarkdownViewMode::LiveBlock);
 
-            // Synchronize DisplayMap for this pane (`O(1)` when version/height unchanged)
+            // Synchronize DisplayMap for this pane (`O(1)` when version/height/wrap unchanged)
             {
                 let doc_info = ws.doc(doc_id).map(|d| {
-                    (
-                        d.snapshot(),
-                        d.markdown.clone(),
-                    )
+                    let rev_row = (is_focused_pane && d.md_reveal_active_line_syntax)
+                        .then(|| d.primary_head_point().row);
+                    (d.snapshot(), d.markdown.clone(), rev_row)
                 });
-                if let Some((snap, md_opt)) = doc_info {
+                if let Some((snap, md_opt, active_rev_row)) = doc_info {
+                    let digits_est = decimal_digits(snap.line_count()).max(3) as f32;
+                    let gutter_est = if is_live_md {
+                        (cell_w * 5.2).round().max(42.0)
+                    } else {
+                        ((digits_est + 3.0) * cell_w).round()
+                    };
+                    let pad_est = if is_live_md {
+                        (cell_w * 1.5).round()
+                    } else {
+                        (cell_w * 1.2).round()
+                    };
+                    let avail_text_px = (pane_rect.w - gutter_est - pad_est - 18.0).max(80.0);
+                    let wrap_cols = ws
+                        .soft_wrap
+                        .then(|| ((avail_text_px / cell_w.max(4.0)).floor() as usize).max(16));
+
                     let pane = &mut ws.panes[pane_idx];
+                    if ws.soft_wrap {
+                        pane.scroll_x_px = 0.0;
+                    }
                     if is_live_md && let Some(ref md) = md_opt {
                         pane.display_map.sync_markdown(
                             snap.rope(),
                             md,
                             base_lh,
                             true,
+                            wrap_cols,
+                            TAB_SPACES,
+                            active_rev_row,
                             snap.version(),
                         );
                     } else {
-                        pane.display_map
-                            .sync_uniform(base_lh, snap.line_count(), snap.version());
+                        pane.display_map.sync_code_or_raw(
+                            snap.rope(),
+                            base_lh,
+                            wrap_cols,
+                            TAB_SPACES,
+                            snap.version(),
+                        );
                     }
                 }
             }
@@ -669,8 +697,23 @@ impl WorkspaceSceneBuilder {
                 }
 
                 // ============================================================
-                // Standard Code / Raw Source Mode Row Rendering
+                // Standard Code / Raw Source Mode Row Rendering (supports Soft Wrap!)
                 // ============================================================
+                let unit_h = rm.unit_line_height_px.max(1.0);
+                if rm.wrapped_lines > 1 && rm.wrap_max_cols > 0 {
+                    compute_line_wrap_ranges(
+                        &self.line_scratch,
+                        0,
+                        rm.wrap_max_cols as usize,
+                        TAB_SPACES,
+                        &mut self.wrap_scratch,
+                    );
+                } else {
+                    self.wrap_scratch.clear();
+                    self.wrap_scratch.push(0..self.line_scratch.len());
+                }
+                let seg_count = self.wrap_scratch.len();
+
                 if is_active_row && selections_snapshot.iter().all(|s| s.is_empty(&snap)) {
                     pane_layer.bg_quads.push(QuadInstance::solid(
                         pane_rect.x + gutter_w,
@@ -681,141 +724,7 @@ impl WorkspaceSceneBuilder {
                     ));
                 }
 
-                // Search match highlights (`Ctrl + F`)
-                for hit in &search_hits {
-                    if hit.start < line_byte_range.end && hit.end > line_byte_range.start {
-                        let ls = hit.start.saturating_sub(line_byte_range.start);
-                        let le = hit
-                            .end
-                            .saturating_sub(line_byte_range.start)
-                            .min(self.line_scratch.len());
-                        let cs = TextShaper::visual_column_at_byte(&self.line_scratch, ls, TAB_SPACES)
-                            as f32;
-                        let ce = TextShaper::visual_column_at_byte(&self.line_scratch, le, TAB_SPACES)
-                            as f32;
-                        let sx = (text_origin_x + cs * cell_w).max(pane_rect.x + gutter_w);
-                        let ex = (text_origin_x + ce * cell_w).min(pane_rect.x + pane_rect.w);
-                        if ex > sx {
-                            pane_layer.bg_quads.push(QuadInstance::rounded(
-                                sx,
-                                line_y + 1.0,
-                                ex - sx,
-                                line_h - 2.0,
-                                3.0,
-                                Rgba::from_hex(0xF59E0B, 0.36),
-                                1.0,
-                                Rgba::from_hex(0xFBBF24, 0.75),
-                            ));
-                        }
-                    }
-                }
-
-                // Multi-cursor selection highlights & beam carets
-                let row_with_nl_end = if row + 1 < total_lines {
-                    line_byte_range.end + 1
-                } else {
-                    line_byte_range.end
-                };
-                for (sel_i, sel) in selections_snapshot.iter().enumerate() {
-                    let sr = sel.byte_range(&snap);
-                    if !sr.is_empty()
-                        && sr.start < row_with_nl_end
-                        && sr.end > line_byte_range.start
-                    {
-                        let ls = sr.start.saturating_sub(line_byte_range.start);
-                        let le = sr
-                            .end
-                            .saturating_sub(line_byte_range.start)
-                            .min(self.line_scratch.len());
-                        let cs =
-                            TextShaper::visual_column_at_byte(&self.line_scratch, ls, TAB_SPACES)
-                                as f32;
-                        let mut ce =
-                            TextShaper::visual_column_at_byte(&self.line_scratch, le, TAB_SPACES)
-                                as f32;
-                        if sr.end > line_byte_range.end {
-                            ce += 1.0;
-                        }
-                        let sx = (text_origin_x + cs * cell_w).max(pane_rect.x + gutter_w);
-                        let ex = (text_origin_x + ce * cell_w)
-                            .max(sx + 2.0)
-                            .min(pane_rect.x + pane_rect.w);
-                        if ex > sx {
-                            pane_layer.bg_quads.push(QuadInstance::rounded(
-                                sx,
-                                line_y,
-                                ex - sx,
-                                line_h,
-                                3.0,
-                                Rgba::from_hex(0x264F78, 0.75),
-                                0.0,
-                                Rgba::TRANSPARENT,
-                            ));
-                            if is_focused_pane
-                                && doc.is_markdown()
-                                && sel_i == doc.primary_selection
-                                && floating_format_anchor.is_none()
-                            {
-                                floating_format_anchor = Some((sx, line_y));
-                            }
-                        }
-                    }
-
-                    // Cursor caret on this row
-                    let head_off = snap.resolve_anchor(&sel.head);
-                    let head_pt = snap.offset_to_point(head_off);
-                    if is_focused_pane && head_pt.row == row {
-                        let vis_col = TextShaper::visual_column_at_byte(
-                            &self.line_scratch,
-                            head_pt.column as usize,
-                            TAB_SPACES,
-                        ) as f32;
-                        let cx = text_origin_x + vis_col * cell_w;
-                        if sel_i == doc.primary_selection {
-                            out.active_cursor_screen = (cx, line_y, line_h);
-                            if let Some(ref pre) = ime_preedit
-                                && !pre.is_empty()
-                            {
-                                let end_x = shaper.shape_line(
-                                    pre,
-                                    cx,
-                                    line_y,
-                                    pane_rect.x + gutter_w,
-                                    pane_rect.x + pane_rect.w,
-                                    TAB_SPACES,
-                                    accent,
-                                    &mut pane_layer.mono_glyphs,
-                                    &mut pane_layer.color_glyphs,
-                                );
-                                pane_layer.fg_quads.push(QuadInstance::solid(
-                                    cx.max(pane_rect.x + gutter_w),
-                                    line_y + line_h - 2.0,
-                                    (end_x - cx).max(cell_w),
-                                    2.0,
-                                    accent,
-                                ));
-                            }
-                        }
-                        if hud.cursor_visible && cx >= pane_rect.x + gutter_w - 1.0 {
-                            pane_layer.fg_quads.push(QuadInstance::rounded(
-                                cx.round(),
-                                line_y + 1.0,
-                                2.0,
-                                (line_h - 2.0).max(2.0),
-                                1.0,
-                                if sel_i == doc.primary_selection {
-                                    Rgba::from_hex(0x58A6FF, 1.0)
-                                } else {
-                                    Rgba::from_hex(0x38BDF8, 0.85)
-                                },
-                                0.0,
-                                Rgba::TRANSPARENT,
-                            ));
-                        }
-                    }
-                }
-
-                // Gutter line number
+                // Gutter line number (anchored on first visual sub-line of this logical row)
                 self.num_scratch.clear();
                 let _ = write!(&mut self.num_scratch, "{}", row + 1);
                 let num_cols = self.num_scratch.len() as f32;
@@ -836,20 +745,176 @@ impl WorkspaceSceneBuilder {
                     &mut pane_layer.color_glyphs,
                 );
 
-                // Syntax-highlighted code runs for this row!
-                shape_code_line_with_highlights(
-                    &self.line_scratch,
-                    line_byte_range.start,
-                    &self.spans_scratch,
-                    shaper.default_mono_style(),
-                    text_origin_x,
-                    line_y,
-                    line_h,
-                    pane_rect.x + gutter_w,
-                    pane_rect.x + pane_rect.w,
-                    shaper,
-                    pane_layer,
-                );
+                let row_with_nl_end = if row + 1 < total_lines {
+                    line_byte_range.end + 1
+                } else {
+                    line_byte_range.end
+                };
+
+                for seg_i in 0..seg_count {
+                    let seg_r = self.wrap_scratch[seg_i].clone();
+                    let sub_y = line_y + (seg_i as f32) * unit_h;
+                    if sub_y + unit_h < pane_rect.y || sub_y > pane_rect.y + pane_rect.h {
+                        continue;
+                    }
+                    let seg_str = &self.line_scratch[seg_r.clone()];
+                    let seg_abs_start = line_byte_range.start + seg_r.start;
+                    let is_last_seg = seg_i + 1 == seg_count;
+
+                    // Search match highlights (`Ctrl + F`) within this visual sub-line
+                    for hit in &search_hits {
+                        if hit.start < line_byte_range.start + seg_r.end
+                            && hit.end > seg_abs_start
+                        {
+                            let ls = hit.start.saturating_sub(seg_abs_start);
+                            let le = hit
+                                .end
+                                .saturating_sub(seg_abs_start)
+                                .min(seg_str.len());
+                            let cs =
+                                TextShaper::visual_column_at_byte(seg_str, ls, TAB_SPACES) as f32;
+                            let ce =
+                                TextShaper::visual_column_at_byte(seg_str, le, TAB_SPACES) as f32;
+                            let sx = (text_origin_x + cs * cell_w).max(pane_rect.x + gutter_w);
+                            let ex = (text_origin_x + ce * cell_w).min(pane_rect.x + pane_rect.w);
+                            if ex > sx {
+                                pane_layer.bg_quads.push(QuadInstance::rounded(
+                                    sx,
+                                    sub_y + 1.0,
+                                    ex - sx,
+                                    unit_h - 2.0,
+                                    3.0,
+                                    Rgba::from_hex(0xF59E0B, 0.36),
+                                    1.0,
+                                    Rgba::from_hex(0xFBBF24, 0.75),
+                                ));
+                            }
+                        }
+                    }
+
+                    // Multi-cursor selection highlights & beam carets on this sub-line
+                    let seg_abs_end_with_nl = if is_last_seg {
+                        row_with_nl_end
+                    } else {
+                        line_byte_range.start + seg_r.end
+                    };
+                    for (sel_i, sel) in selections_snapshot.iter().enumerate() {
+                        let sr = sel.byte_range(&snap);
+                        if !sr.is_empty()
+                            && sr.start < seg_abs_end_with_nl
+                            && sr.end > seg_abs_start
+                        {
+                            let ls = sr.start.saturating_sub(seg_abs_start);
+                            let le = sr
+                                .end
+                                .saturating_sub(seg_abs_start)
+                                .min(seg_str.len());
+                            let cs =
+                                TextShaper::visual_column_at_byte(seg_str, ls, TAB_SPACES) as f32;
+                            let mut ce =
+                                TextShaper::visual_column_at_byte(seg_str, le, TAB_SPACES) as f32;
+                            if is_last_seg && sr.end > line_byte_range.end {
+                                ce += 1.0;
+                            }
+                            let sx = (text_origin_x + cs * cell_w).max(pane_rect.x + gutter_w);
+                            let ex = (text_origin_x + ce * cell_w)
+                                .max(sx + 2.0)
+                                .min(pane_rect.x + pane_rect.w);
+                            if ex > sx {
+                                pane_layer.bg_quads.push(QuadInstance::rounded(
+                                    sx,
+                                    sub_y,
+                                    ex - sx,
+                                    unit_h,
+                                    3.0,
+                                    Rgba::from_hex(0x264F78, 0.75),
+                                    0.0,
+                                    Rgba::TRANSPARENT,
+                                ));
+                                if is_focused_pane
+                                    && doc.is_markdown()
+                                    && sel_i == doc.primary_selection
+                                    && floating_format_anchor.is_none()
+                                {
+                                    floating_format_anchor = Some((sx, sub_y));
+                                }
+                            }
+                        }
+
+                        // Cursor caret on this visual sub-line
+                        let head_off = snap.resolve_anchor(&sel.head);
+                        let head_pt = snap.offset_to_point(head_off);
+                        let col_b = head_pt.column as usize;
+                        let on_this_seg = is_focused_pane
+                            && head_pt.row == row
+                            && col_b >= seg_r.start
+                            && (col_b < seg_r.end || (is_last_seg && col_b <= seg_r.end));
+
+                        if on_this_seg {
+                            let local_col = col_b.saturating_sub(seg_r.start).min(seg_str.len());
+                            let vis_col =
+                                TextShaper::visual_column_at_byte(seg_str, local_col, TAB_SPACES)
+                                    as f32;
+                            let cx = text_origin_x + vis_col * cell_w;
+                            if sel_i == doc.primary_selection {
+                                out.active_cursor_screen = (cx, sub_y, unit_h);
+                                if let Some(ref pre) = ime_preedit
+                                    && !pre.is_empty()
+                                {
+                                    let end_x = shaper.shape_line(
+                                        pre,
+                                        cx,
+                                        sub_y,
+                                        pane_rect.x + gutter_w,
+                                        pane_rect.x + pane_rect.w,
+                                        TAB_SPACES,
+                                        accent,
+                                        &mut pane_layer.mono_glyphs,
+                                        &mut pane_layer.color_glyphs,
+                                    );
+                                    pane_layer.fg_quads.push(QuadInstance::solid(
+                                        cx.max(pane_rect.x + gutter_w),
+                                        sub_y + unit_h - 2.0,
+                                        (end_x - cx).max(cell_w),
+                                        2.0,
+                                        accent,
+                                    ));
+                                }
+                            }
+                            if hud.cursor_visible && cx >= pane_rect.x + gutter_w - 1.0 {
+                                pane_layer.fg_quads.push(QuadInstance::rounded(
+                                    cx.round(),
+                                    sub_y + 1.0,
+                                    2.0,
+                                    (unit_h - 2.0).max(2.0),
+                                    1.0,
+                                    if sel_i == doc.primary_selection {
+                                        Rgba::from_hex(0x58A6FF, 1.0)
+                                    } else {
+                                        Rgba::from_hex(0x38BDF8, 0.85)
+                                    },
+                                    0.0,
+                                    Rgba::TRANSPARENT,
+                                ));
+                            }
+                        }
+                    }
+
+                    // Syntax-highlighted code runs for this visual sub-line!
+                    shape_code_line_with_highlights(
+                        seg_str,
+                        seg_abs_start,
+                        &self.spans_scratch,
+                        shaper.default_mono_style(),
+                        text_origin_x,
+                        sub_y,
+                        unit_h,
+                        pane_rect.x + gutter_w,
+                        pane_rect.x + pane_rect.w,
+                        shaper,
+                        pane_layer,
+                    );
+                }
             }
 
             // Block Drag Drop-Target Indicator Line
@@ -1297,6 +1362,7 @@ impl WorkspaceSceneBuilder {
             }
 
             let code_style = TextStyle::mono((base_font_px * 0.94).round());
+            let fence_unit_h = rm.unit_line_height_px.max(1.0);
             self.fence_spans_scratch.clear();
             highlight_snippet_lexical(
                 language_id,
@@ -1304,38 +1370,58 @@ impl WorkspaceSceneBuilder {
                 line_byte_range.start,
                 &mut self.fence_spans_scratch,
             );
-            shape_code_line_with_highlights(
-                &self.line_scratch,
-                line_byte_range.start,
-                &self.fence_spans_scratch,
-                code_style,
-                card_text_x,
-                line_y,
-                line_h,
-                clip_min + 8.0,
-                clip_max - 8.0,
-                shaper,
-                layer,
-            );
-
-            self.draw_mono_selections_and_carets_on_row(
-                row,
-                line_y,
-                line_h,
-                line_byte_range,
-                card_text_x,
-                clip_min + 6.0,
-                clip_max,
-                code_style,
-                is_focused_pane,
-                selections,
-                snap,
-                hud.cursor_visible,
-                shaper,
-                layer,
-                out,
-                floating_format_anchor,
-            );
+            if rm.wrapped_lines > 1 && rm.wrap_max_cols > 0 {
+                compute_line_wrap_ranges(
+                    &self.line_scratch,
+                    0,
+                    rm.wrap_max_cols as usize,
+                    TAB_SPACES,
+                    &mut self.wrap_scratch,
+                );
+            } else {
+                self.wrap_scratch.clear();
+                self.wrap_scratch.push(0..self.line_scratch.len());
+            }
+            let f_seg_count = self.wrap_scratch.len();
+            for seg_i in 0..f_seg_count {
+                let seg_r = self.wrap_scratch[seg_i].clone();
+                let sub_y = line_y + (seg_i as f32) * fence_unit_h;
+                let seg_str = &self.line_scratch[seg_r.clone()];
+                let seg_abs = line_byte_range.start + seg_r.start;
+                shape_code_line_with_highlights(
+                    seg_str,
+                    seg_abs,
+                    &self.fence_spans_scratch,
+                    code_style,
+                    card_text_x,
+                    sub_y,
+                    fence_unit_h,
+                    clip_min + 8.0,
+                    clip_max - 8.0,
+                    shaper,
+                    layer,
+                );
+                self.draw_mono_selections_and_carets_on_subline(
+                    row,
+                    sub_y,
+                    fence_unit_h,
+                    line_byte_range,
+                    &seg_r,
+                    seg_i + 1 == f_seg_count,
+                    card_text_x,
+                    clip_min + 6.0,
+                    clip_max,
+                    code_style,
+                    is_focused_pane,
+                    selections,
+                    snap,
+                    hud.cursor_visible,
+                    shaper,
+                    layer,
+                    out,
+                    floating_format_anchor,
+                );
+            }
             return;
         }
 
@@ -1450,7 +1536,9 @@ impl WorkspaceSceneBuilder {
 
         // ====================================================================
         // Rich Block & Inline Projection (Headings, Tasks, Lists, Callouts, Paragraphs)
+        // Supports Multi-Subline Soft Wrapping with Hanging Indent!
         // ====================================================================
+        let unit_h = rm.unit_line_height_px.max(1.0);
         let mut content_start_in_line = 0usize;
         let mut pen_x = base_origin_x;
         let row_font_px = (base_font_px * rm.font_scale).round();
@@ -1488,7 +1576,7 @@ impl WorkspaceSceneBuilder {
                     content_start_in_line =
                         content_byte_offset.saturating_sub(line_byte_range.start);
                     let box_sz = (base_font_px * 1.05).round().clamp(14.0, 22.0);
-                    let box_y = line_y + (line_h - box_sz) * 0.5;
+                    let box_y = line_y + (unit_h - box_sz) * 0.5;
                     let cb_rect = Rect::new(pen_x, box_y, box_sz, box_sz);
                     layer.bg_quads.push(QuadInstance::rounded(
                         cb_rect.x,
@@ -1509,7 +1597,6 @@ impl WorkspaceSceneBuilder {
                         },
                     ));
                     if *checked {
-                        // Crisp 100% GPU geometric checkmark inside checkbox (zero missing-glyph tofu!)
                         let ck_col = Rgba::from_hex(0x0B0F17, 1.0);
                         let bx = cb_rect.x;
                         let by = cb_rect.y;
@@ -1549,7 +1636,7 @@ impl WorkspaceSceneBuilder {
                     let dot_sz = 5.5;
                     layer.bg_quads.push(QuadInstance::rounded(
                         pen_x + 4.0,
-                        line_y + (line_h - dot_sz) * 0.5,
+                        line_y + (unit_h - dot_sz) * 0.5,
                         dot_sz,
                         dot_sz,
                         3.0,
@@ -1575,7 +1662,7 @@ impl WorkspaceSceneBuilder {
                         TextStyle::sans(row_font_px, true, false),
                         pen_x,
                         line_y,
-                        line_h,
+                        unit_h,
                         clip_min,
                         clip_max,
                         TAB_SPACES,
@@ -1596,7 +1683,7 @@ impl WorkspaceSceneBuilder {
                             TextStyle::sans(row_font_px, true, false),
                             pen_x,
                             line_y,
-                            line_h,
+                            unit_h,
                             clip_min,
                             clip_max,
                             TAB_SPACES,
@@ -1607,8 +1694,8 @@ impl WorkspaceSceneBuilder {
                         if is_active_row {
                             let caret_h = (row_font_px * 1.32)
                                 .round()
-                                .clamp(16.0, (line_h - 2.0).max(16.0));
-                            let caret_y = (line_y + (line_h - caret_h) * 0.5).round();
+                                .clamp(16.0, (unit_h - 2.0).max(16.0));
+                            let caret_y = (line_y + (unit_h - caret_h) * 0.5).round();
                             out.active_cursor_screen = (pen_x, caret_y, caret_h);
                             if hud.cursor_visible {
                                 layer.fg_quads.push(QuadInstance::rounded(
@@ -1641,146 +1728,188 @@ impl WorkspaceSceneBuilder {
         let runs = parse_inline_runs(&self.line_scratch, content_start_in_line, reveal_raw);
         let content_origin_x = pen_x;
 
-        // Render inline styled runs & record `[run_start_x, run_end_x]` for exact cursor/selection placement!
-        let mut run_coords: Vec<(Range<usize>, f32, f32, TextStyle)> =
-            Vec::with_capacity(runs.len());
-
-        for InlineRun {
-            line_byte_range: r_bytes,
-            style: in_style,
-        } in runs
-        {
-            let slice = &self.line_scratch[r_bytes.clone()];
-            let (t_style, tint) = match in_style {
-                InlineStyle::Normal => (base_row_style, text_tint),
-                InlineStyle::Bold => (
-                    TextStyle::sans(row_font_px, true, base_row_style.italic),
-                    Rgba::from_hex(0xF8FAFC, 1.0),
-                ),
-                InlineStyle::Italic => (
-                    TextStyle::sans(row_font_px, base_row_style.bold, true),
-                    text_tint,
-                ),
-                InlineStyle::BoldItalic => (
-                    TextStyle::sans(row_font_px, true, true),
-                    Rgba::from_hex(0xF8FAFC, 1.0),
-                ),
-                InlineStyle::Strikethrough => (base_row_style, Rgba::from_hex(0x64748B, 1.0)),
-                InlineStyle::InlineCode => (
-                    TextStyle::mono((row_font_px * 0.90).round()),
-                    Rgba::from_hex(0xF472B6, 1.0),
-                ),
-                InlineStyle::Link { .. } => (base_row_style, accent),
-            };
-
-            if matches!(in_style, InlineStyle::InlineCode) {
-                let w = shaper.x_offset_for_styled_byte(slice, t_style, slice.len(), TAB_SPACES);
-                layer.bg_quads.push(QuadInstance::rounded(
-                    pen_x - 3.0,
-                    line_y + 3.0,
-                    w + 6.0,
-                    (line_h - 6.0).max(12.0),
-                    4.0,
-                    Rgba::from_hex(0x1E2536, 0.95),
-                    1.0,
-                    Rgba::from_hex(0x2D374E, 1.0),
-                ));
-                pen_x += 2.0;
-            }
-
-            let start_x = pen_x;
-            let end_x = shaper.shape_styled(
-                slice,
-                t_style,
-                start_x,
-                line_y,
-                line_h,
-                clip_min,
-                clip_max,
+        if rm.wrapped_lines > 1 && rm.wrap_max_cols > 0 {
+            compute_line_wrap_ranges(
+                &self.line_scratch,
+                content_start_in_line,
+                rm.wrap_max_cols as usize,
                 TAB_SPACES,
-                tint,
-                &mut layer.mono_glyphs,
-                &mut layer.color_glyphs,
+                &mut self.wrap_scratch,
             );
+        } else {
+            let cs = content_start_in_line.min(self.line_scratch.len());
+            self.wrap_scratch.clear();
+            self.wrap_scratch.push(cs..self.line_scratch.len());
+        }
+        let seg_count = self.wrap_scratch.len();
 
-            if matches!(in_style, InlineStyle::InlineCode) {
-                pen_x = end_x + 3.0;
-            } else {
-                pen_x = end_x;
-            }
+        // `(seg_i, byte_range_in_line, start_x, end_x, TextStyle)` across all soft-wrapped sub-lines
+        let mut sub_run_coords: Vec<(usize, Range<usize>, f32, f32, TextStyle)> =
+            Vec::with_capacity(runs.len() + seg_count);
 
-            if matches!(in_style, InlineStyle::Link { .. }) && end_x > start_x {
-                layer.bg_quads.push(QuadInstance::solid(
-                    start_x.max(clip_min),
-                    line_y + line_h - 4.0,
-                    (end_x - start_x).max(2.0),
-                    1.0,
-                    Rgba::from_hex(0x38BDF8, 0.65),
-                ));
-            }
-            if matches!(in_style, InlineStyle::Strikethrough) && end_x > start_x {
-                layer.bg_quads.push(QuadInstance::solid(
-                    start_x.max(clip_min),
-                    line_y + line_h * 0.52,
-                    (end_x - start_x).max(2.0),
-                    1.2,
-                    Rgba::from_hex(0x64748B, 0.9),
-                ));
-            }
+        for seg_i in 0..seg_count {
+            let seg_r = self.wrap_scratch[seg_i].clone();
+            let sub_y = line_y + (seg_i as f32) * unit_h;
+            let mut sub_pen_x = content_origin_x;
 
-            run_coords.push((r_bytes, start_x, end_x, t_style));
+            for InlineRun {
+                line_byte_range: r_bytes,
+                style: in_style,
+            } in &runs
+            {
+                let ov_s = r_bytes.start.max(seg_r.start);
+                let ov_e = r_bytes.end.min(seg_r.end);
+                if ov_s >= ov_e && !(r_bytes.is_empty() && ov_s == seg_r.start) {
+                    continue;
+                }
+                let slice = &self.line_scratch[ov_s..ov_e];
+                let (t_style, tint) = match in_style {
+                    InlineStyle::Normal => (base_row_style, text_tint),
+                    InlineStyle::Bold => (
+                        TextStyle::sans(row_font_px, true, base_row_style.italic),
+                        Rgba::from_hex(0xF8FAFC, 1.0),
+                    ),
+                    InlineStyle::Italic => (
+                        TextStyle::sans(row_font_px, base_row_style.bold, true),
+                        text_tint,
+                    ),
+                    InlineStyle::BoldItalic => (
+                        TextStyle::sans(row_font_px, true, true),
+                        Rgba::from_hex(0xF8FAFC, 1.0),
+                    ),
+                    InlineStyle::Strikethrough => (base_row_style, Rgba::from_hex(0x64748B, 1.0)),
+                    InlineStyle::InlineCode => (
+                        TextStyle::mono((row_font_px * 0.90).round()),
+                        Rgba::from_hex(0xF472B6, 1.0),
+                    ),
+                    InlineStyle::Link { .. } => (base_row_style, accent),
+                };
+
+                if matches!(in_style, InlineStyle::InlineCode) && !slice.is_empty() {
+                    let w =
+                        shaper.x_offset_for_styled_byte(slice, t_style, slice.len(), TAB_SPACES);
+                    layer.bg_quads.push(QuadInstance::rounded(
+                        sub_pen_x - 3.0,
+                        sub_y + 3.0,
+                        w + 6.0,
+                        (unit_h - 6.0).max(12.0),
+                        4.0,
+                        Rgba::from_hex(0x1E2536, 0.95),
+                        1.0,
+                        Rgba::from_hex(0x2D374E, 1.0),
+                    ));
+                    sub_pen_x += 2.0;
+                }
+
+                let start_x = sub_pen_x;
+                let end_x = shaper.shape_styled(
+                    slice,
+                    t_style,
+                    start_x,
+                    sub_y,
+                    unit_h,
+                    clip_min,
+                    clip_max,
+                    TAB_SPACES,
+                    tint,
+                    &mut layer.mono_glyphs,
+                    &mut layer.color_glyphs,
+                );
+
+                if matches!(in_style, InlineStyle::InlineCode) && !slice.is_empty() {
+                    sub_pen_x = end_x + 3.0;
+                } else {
+                    sub_pen_x = end_x;
+                }
+
+                if matches!(in_style, InlineStyle::Link { .. }) && end_x > start_x {
+                    layer.bg_quads.push(QuadInstance::solid(
+                        start_x.max(clip_min),
+                        sub_y + unit_h - 4.0,
+                        (end_x - start_x).max(2.0),
+                        1.0,
+                        Rgba::from_hex(0x38BDF8, 0.65),
+                    ));
+                }
+                if matches!(in_style, InlineStyle::Strikethrough) && end_x > start_x {
+                    layer.bg_quads.push(QuadInstance::solid(
+                        start_x.max(clip_min),
+                        sub_y + unit_h * 0.52,
+                        (end_x - start_x).max(2.0),
+                        1.2,
+                        Rgba::from_hex(0x64748B, 0.9),
+                    ));
+                }
+
+                sub_run_coords.push((seg_i, ov_s..ov_e, start_x, end_x, t_style));
+            }
         }
 
-        // Map selections & carets onto proportional inline runs!
-        let map_local_byte_to_x = |local_b: usize, sh: &mut TextShaper| -> f32 {
-            if run_coords.is_empty() {
-                return content_origin_x;
-            }
-            for (r, sx, ex, st) in &run_coords {
-                if local_b <= r.start {
-                    return *sx;
-                }
-                if local_b <= r.end {
-                    let mut safe_b = local_b.min(self.line_scratch.len());
-                    while safe_b > r.start && !self.line_scratch.is_char_boundary(safe_b) {
-                        safe_b -= 1;
+        let map_byte_on_seg =
+            |target_seg: usize, local_b: usize, sh: &mut TextShaper| -> f32 {
+                let mut last_end = content_origin_x;
+                for (si, r, sx, ex, st) in &sub_run_coords {
+                    if *si != target_seg {
+                        continue;
                     }
-                    let sub = &self.line_scratch[r.start..safe_b];
-                    return *sx + sh.x_offset_for_styled_byte(sub, *st, sub.len(), TAB_SPACES);
+                    if local_b <= r.start {
+                        return *sx;
+                    }
+                    if local_b <= r.end {
+                        let mut safe_b = local_b.min(self.line_scratch.len());
+                        while safe_b > r.start && !self.line_scratch.is_char_boundary(safe_b) {
+                            safe_b -= 1;
+                        }
+                        let sub = &self.line_scratch[r.start..safe_b];
+                        return *sx
+                            + sh.x_offset_for_styled_byte(sub, *st, sub.len(), TAB_SPACES);
+                    }
+                    last_end = *ex;
                 }
-                let _ = ex;
-            }
-            run_coords.last().map_or(content_origin_x, |c| c.2)
-        };
+                last_end
+            };
 
         let row_with_nl = line_byte_range.end + 1;
         for (sel_i, sel) in selections.iter().enumerate() {
             let sr = sel.byte_range(snap);
             if !sr.is_empty() && sr.start < row_with_nl && sr.end > line_byte_range.start {
-                let ls = sr.start.saturating_sub(line_byte_range.start);
-                let le = sr
+                let ls_row = sr.start.saturating_sub(line_byte_range.start);
+                let le_row = sr
                     .end
                     .saturating_sub(line_byte_range.start)
                     .min(self.line_scratch.len());
-                let sx = map_local_byte_to_x(ls, shaper).max(clip_min);
-                let mut ex = map_local_byte_to_x(le, shaper);
-                if sr.end > line_byte_range.end {
-                    ex += 6.0;
-                }
-                ex = ex.max(sx + 2.0).min(clip_max);
-                if ex > sx {
-                    layer.bg_quads.push(QuadInstance::rounded(
-                        sx,
-                        line_y + 1.0,
-                        ex - sx,
-                        line_h - 2.0,
-                        4.0,
-                        Rgba::from_hex(0x264F78, 0.68),
-                        0.0,
-                        Rgba::TRANSPARENT,
-                    ));
-                    if is_focused_pane && sel_i == 0 && floating_format_anchor.is_none() {
-                        *floating_format_anchor = Some((sx, line_y));
+
+                for (seg_i, seg_r) in self.wrap_scratch.iter().enumerate() {
+                    let is_last = seg_i + 1 == seg_count;
+                    if le_row <= seg_r.start && !(is_last && sr.end > line_byte_range.end && ls_row <= seg_r.end) {
+                        continue;
+                    }
+                    if ls_row >= seg_r.end && !is_last {
+                        continue;
+                    }
+                    let sub_y = line_y + (seg_i as f32) * unit_h;
+                    let sub_ls = ls_row.max(seg_r.start);
+                    let sub_le = le_row.min(seg_r.end);
+                    let sx = map_byte_on_seg(seg_i, sub_ls, shaper).max(clip_min);
+                    let mut ex = map_byte_on_seg(seg_i, sub_le, shaper);
+                    if is_last && sr.end > line_byte_range.end {
+                        ex += 6.0;
+                    }
+                    ex = ex.max(sx + 2.0).min(clip_max);
+                    if ex > sx {
+                        layer.bg_quads.push(QuadInstance::rounded(
+                            sx,
+                            sub_y + 1.0,
+                            ex - sx,
+                            unit_h - 2.0,
+                            4.0,
+                            Rgba::from_hex(0x264F78, 0.68),
+                            0.0,
+                            Rgba::TRANSPARENT,
+                        ));
+                        if is_focused_pane && sel_i == 0 && floating_format_anchor.is_none() {
+                            *floating_format_anchor = Some((sx, sub_y));
+                        }
                     }
                 }
             }
@@ -1788,11 +1917,20 @@ impl WorkspaceSceneBuilder {
             let head_off = snap.resolve_anchor(&sel.head);
             let head_pt = snap.offset_to_point(head_off);
             if is_focused_pane && head_pt.row == row {
-                let cx = map_local_byte_to_x(head_pt.column as usize, shaper);
+                let col_b = head_pt.column as usize;
+                let mut target_seg = 0usize;
+                for (si, seg_r) in self.wrap_scratch.iter().enumerate() {
+                    if col_b < seg_r.end || si + 1 == seg_count {
+                        target_seg = si;
+                        break;
+                    }
+                }
+                let sub_y = line_y + (target_seg as f32) * unit_h;
+                let cx = map_byte_on_seg(target_seg, col_b, shaper);
                 let caret_h = (row_font_px * 1.32)
                     .round()
-                    .clamp(16.0, (line_h - 2.0).max(16.0));
-                let caret_y = (line_y + (line_h - caret_h) * 0.5).round();
+                    .clamp(16.0, (unit_h - 2.0).max(16.0));
+                let caret_y = (sub_y + (unit_h - caret_h) * 0.5).round();
                 if sel_i == 0 {
                     out.active_cursor_screen = (cx, caret_y, caret_h);
                 }
@@ -1813,12 +1951,14 @@ impl WorkspaceSceneBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_mono_selections_and_carets_on_row(
+    fn draw_mono_selections_and_carets_on_subline(
         &self,
         row: u32,
-        line_y: f32,
-        line_h: f32,
+        sub_y: f32,
+        unit_h: f32,
         line_byte_range: &Range<usize>,
+        seg_r: &Range<usize>,
+        is_last_seg: bool,
         origin_x: f32,
         clip_min: f32,
         clip_max: f32,
@@ -1832,58 +1972,63 @@ impl WorkspaceSceneBuilder {
         out: &mut FrameUiOutput,
         floating_format_anchor: &mut Option<(f32, f32)>,
     ) {
-        let row_end_nl = line_byte_range.end + 1;
+        let seg_str = &self.line_scratch[seg_r.clone()];
+        let seg_abs_start = line_byte_range.start + seg_r.start;
+        let seg_abs_end = if is_last_seg {
+            line_byte_range.end + 1
+        } else {
+            line_byte_range.start + seg_r.end
+        };
+
         for (sel_i, sel) in selections.iter().enumerate() {
             let sr = sel.byte_range(snap);
-            if !sr.is_empty() && sr.start < row_end_nl && sr.end > line_byte_range.start {
-                let ls = sr.start.saturating_sub(line_byte_range.start);
-                let le = sr
-                    .end
-                    .saturating_sub(line_byte_range.start)
-                    .min(self.line_scratch.len());
+            if !sr.is_empty() && sr.start < seg_abs_end && sr.end > seg_abs_start {
+                let ls = sr.start.saturating_sub(seg_abs_start);
+                let le = sr.end.saturating_sub(seg_abs_start).min(seg_str.len());
                 let sx = (origin_x
-                    + shaper.x_offset_for_styled_byte(&self.line_scratch, style, ls, TAB_SPACES))
+                    + shaper.x_offset_for_styled_byte(seg_str, style, ls, TAB_SPACES))
                 .max(clip_min);
                 let ex = (origin_x
-                    + shaper.x_offset_for_styled_byte(&self.line_scratch, style, le, TAB_SPACES))
+                    + shaper.x_offset_for_styled_byte(seg_str, style, le, TAB_SPACES))
                 .max(sx + 2.0)
                 .min(clip_max);
                 if ex > sx {
                     layer.bg_quads.push(QuadInstance::rounded(
                         sx,
-                        line_y,
+                        sub_y,
                         ex - sx,
-                        line_h,
+                        unit_h,
                         3.0,
                         Rgba::from_hex(0x264F78, 0.72),
                         0.0,
                         Rgba::TRANSPARENT,
                     ));
                     if is_focused_pane && sel_i == 0 && floating_format_anchor.is_none() {
-                        *floating_format_anchor = Some((sx, line_y));
+                        *floating_format_anchor = Some((sx, sub_y));
                     }
                 }
             }
 
             let head_off = snap.resolve_anchor(&sel.head);
             let head_pt = snap.offset_to_point(head_off);
-            if is_focused_pane && head_pt.row == row {
+            let col_b = head_pt.column as usize;
+            if is_focused_pane
+                && head_pt.row == row
+                && col_b >= seg_r.start
+                && (col_b < seg_r.end || (is_last_seg && col_b <= seg_r.end))
+            {
+                let local_col = col_b.saturating_sub(seg_r.start).min(seg_str.len());
                 let cx = origin_x
-                    + shaper.x_offset_for_styled_byte(
-                        &self.line_scratch,
-                        style,
-                        head_pt.column as usize,
-                        TAB_SPACES,
-                    );
+                    + shaper.x_offset_for_styled_byte(seg_str, style, local_col, TAB_SPACES);
                 if sel_i == 0 {
-                    out.active_cursor_screen = (cx, line_y, line_h);
+                    out.active_cursor_screen = (cx, sub_y, unit_h);
                 }
                 if cursor_visible && cx >= clip_min {
                     layer.fg_quads.push(QuadInstance::rounded(
                         cx.round(),
-                        line_y + 1.0,
+                        sub_y + 1.0,
                         2.0,
-                        (line_h - 2.0).max(2.0),
+                        (unit_h - 2.0).max(2.0),
                         1.0,
                         Rgba::from_hex(0x58A6FF, 1.0),
                         0.0,

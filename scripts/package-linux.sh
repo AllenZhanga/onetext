@@ -177,12 +177,13 @@ if command -v makepkg >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
   cat > "$PKG_WORK/PKGBUILD" << EOF
 pkgname=onetext
 pkgver=${VERSION}
-pkgrel=4
+pkgrel=5
 pkgdesc="Native Rust + wgpu 120Hz Code and Feishu-grade Markdown Editor"
 arch=('${ARCH}')
 url="https://github.com/AllenZhanga/onetext"
 license=('MIT' 'Apache-2.0')
-depends=('glibc' 'gcc-libs' 'vulkan-icd-loader' 'hicolor-icon-theme')
+depends=('glibc' 'gcc-libs' 'mesa' 'vulkan-icd-loader' 'hicolor-icon-theme')
+optdepends=('vulkan-swrast: CPU Vulkan software rendering fallback for GPU-less systems')
 options=('!strip' '!debug')
 source=('payload.tar.gz')
 sha256sums=('SKIP')

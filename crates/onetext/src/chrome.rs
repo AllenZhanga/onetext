@@ -199,6 +199,24 @@ pub fn render_top_tab_bar(
     );
     right_cursor_x = split_btn.x - 6.0;
 
+    if ws.active_doc().is_some_and(|d| d.is_text_editable()) {
+        right_cursor_x = draw_pill_button(
+            chrome,
+            shaper,
+            theme,
+            ui_style,
+            right_cursor_x,
+            btn_y,
+            btn_h,
+            "自动换行",
+            ws.soft_wrap,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::ToggleSoftWrap,
+            &mut out.hit_regions,
+        ) - 6.0;
+    }
+
     if active_is_md {
         if active_md_mode != MarkdownViewMode::RawSource {
             right_cursor_x = draw_pill_button(
@@ -443,10 +461,15 @@ pub fn render_bottom_status_bar(
 
     hud_scratch.clear();
     if let Some(doc) = ws.active_doc() {
-        let notice_tag = ws
-            .status_notice
-            .as_deref()
-            .map_or(String::new(), |n| format!("  |  {n}"));
+        let sw_tag = if hud.software_renderer {
+            "  |  CPU 软渲染"
+        } else {
+            ""
+        };
+        let notice_tag = ws.status_notice.as_deref().map_or_else(
+            || sw_tag.to_string(),
+            |n| format!("{sw_tag}  |  {n}"),
+        );
         match &doc.view_kind {
             DocumentViewKind::TextEditor => {
                 let pt = doc.primary_head_point();

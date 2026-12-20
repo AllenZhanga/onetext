@@ -338,6 +338,13 @@ fn build_app_category_items(ws: &Workspace, cat: AppMenuCategory) -> Vec<MenuIte
                 danger: false,
                 action: UiAction::OpenInFileSearch,
             },
+            MenuItemSpec::Command {
+                icon: Some(VectorIcon::Search),
+                label: "跨项目全文搜索与替换".into(),
+                shortcut: "Ctrl+Shift+F",
+                danger: false,
+                action: UiAction::OpenWorkspaceSearch,
+            },
         ],
         AppMenuCategory::View => vec![
             MenuItemSpec::Command {
@@ -355,6 +362,13 @@ fn build_app_category_items(ws: &Workspace, cat: AppMenuCategory) -> Vec<MenuIte
                 action: UiAction::ToggleBottomDock,
             },
             MenuItemSpec::Command {
+                icon: Some(VectorIcon::Layers),
+                label: "打开文档结构大纲".into(),
+                shortcut: "Ctrl+Alt+O",
+                danger: false,
+                action: UiAction::OpenOutlinePanel,
+            },
+            MenuItemSpec::Command {
                 icon: Some(VectorIcon::Extensions),
                 label: "打开扩展市场".into(),
                 shortcut: "Ctrl+Shift+X",
@@ -362,6 +376,17 @@ fn build_app_category_items(ws: &Workspace, cat: AppMenuCategory) -> Vec<MenuIte
                 action: UiAction::SelectLeftActivity("onetext.extensions".into()),
             },
             MenuItemSpec::Divider,
+            MenuItemSpec::Command {
+                icon: None,
+                label: if ws.soft_wrap {
+                    "关闭自动软换行".into()
+                } else {
+                    "开启自动软换行".into()
+                },
+                shortcut: "Alt+Z",
+                danger: false,
+                action: UiAction::ToggleSoftWrap,
+            },
             MenuItemSpec::Command {
                 icon: Some(VectorIcon::SplitColumns),
                 label: "切换左右分屏".into(),

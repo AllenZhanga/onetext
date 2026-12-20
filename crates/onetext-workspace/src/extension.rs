@@ -184,7 +184,16 @@ impl ExtensionRegistry {
                 icon: ActivityIconId::Search,
                 plugin_id: "onetext.core".into(),
                 builtin: true,
-                description: "跨项目文件检索与页内搜索".into(),
+                description: "跨项目全文检索与批量替换 (Ctrl+Shift+F)".into(),
+            },
+            PanelDescriptor {
+                id: "onetext.outline".into(),
+                title: "大纲".into(),
+                slot: DockSlot::LeftPrimary,
+                icon: ActivityIconId::Layers,
+                plugin_id: "onetext.core".into(),
+                builtin: true,
+                description: "文档章节与代码符号结构大纲".into(),
             },
             PanelDescriptor {
                 id: "onetext.extensions".into(),
