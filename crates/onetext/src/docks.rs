@@ -285,6 +285,14 @@ pub fn render_extensible_left_panel(
         theme.border_hairline,
     ));
 
+    let body_rect = Rect::new(
+        panel_x,
+        body_top,
+        panel_w - 1.0,
+        (main_y + main_h - body_top).max(1.0),
+    );
+    let body_layer = scene.push_layer(Some(body_rect.to_scissor()));
+
     match active_id.as_str() {
         "onetext.search" => render_search_left_panel(
             ws,
@@ -297,7 +305,7 @@ pub fn render_extensible_left_panel(
             panel_w,
             base_lh,
             hud,
-            layer,
+            body_layer,
             out,
         ),
         "onetext.extensions" => render_vscode_marketplace_list(
@@ -312,7 +320,7 @@ pub fn render_extensible_left_panel(
             panel_w,
             base_lh,
             hud,
-            layer,
+            body_layer,
             out,
         ),
         "onetext.maven" => render_maven_left_panel(
@@ -327,7 +335,7 @@ pub fn render_extensible_left_panel(
             panel_w,
             base_lh,
             hud,
-            layer,
+            body_layer,
             out,
         ),
         other => {
@@ -340,7 +348,7 @@ pub fn render_extensible_left_panel(
                     ui_bold_style,
                     Rect::new(panel_x + 10.0, body_top + 10.0, (panel_w - 21.0).max(80.0), 120.0),
                     base_lh,
-                    layer,
+                    body_layer,
                 );
             }
         }
@@ -369,15 +377,19 @@ fn render_vscode_marketplace_list(
     let row_x = panel_x + 6.0;
     let row_w = (panel_w - 13.0).max(96.0);
     let row_h = (base_lh * 2.55).round().max(58.0);
-    let mut y = body_top + 6.0;
+    let mut y = body_top + 6.0 - ws.left_panel_scroll_y_px;
     let selected_id = ws.extensions.selected_marketplace_id.as_deref();
 
     for plug in ws.extensions.marketplace_plugins() {
-        if y + row_h > max_y - 4.0 {
+        if y + row_h < body_top {
+            y += row_h + 4.0;
+            continue;
+        }
+        if y > max_y - 4.0 {
             break;
         }
         let row_r = Rect::new(row_x, y, row_w, row_h);
-        let hov = row_r.contains(hud.mouse_x, hud.mouse_y);
+        let hov = hud.mouse_y >= body_top && row_r.contains(hud.mouse_x, hud.mouse_y);
         let is_sel = selected_id == Some(plug.id.as_str());
 
         if is_sel || hov {
@@ -398,8 +410,14 @@ fn render_vscode_marketplace_list(
         }
 
         // Row click opens the Plugin Detail Page in the center editor area (pushed BEFORE `[安装]` pill!)
-        out.hit_regions
-            .push((row_r, UiAction::OpenPluginDetail(plug.id.clone())));
+        if row_r.y + row_r.h > body_top {
+            let hit_y = row_r.y.max(body_top);
+            let hit_h = (row_r.y + row_r.h - hit_y).max(0.0);
+            out.hit_regions.push((
+                Rect::new(row_r.x, hit_y, row_r.w, hit_h),
+                UiAction::OpenPluginDetail(plug.id.clone()),
+            ));
+        }
 
         // 1. Plugin Logo Tile (`34x34`)
         let logo_sz = 34.0f32;
@@ -467,8 +485,14 @@ fn render_vscode_marketplace_list(
                 &mut layer.fg_mono_glyphs,
                 &mut layer.color_glyphs,
             );
-            out.hit_regions
-                .push((btn_r, UiAction::InstallPlugin(plug.id.clone())));
+            if btn_r.y + btn_r.h > body_top {
+                let hy = btn_r.y.max(body_top);
+                let hh = (btn_r.y + btn_r.h - hy).max(0.0);
+                out.hit_regions.push((
+                    Rect::new(btn_r.x, hy, btn_r.w, hh),
+                    UiAction::InstallPlugin(plug.id.clone()),
+                ));
+            }
             btn_r.x - 6.0
         } else {
             let tag = if plug.builtin { "内置" } else { "已安装" };
@@ -571,7 +595,7 @@ fn render_maven_left_panel(
 ) {
     let modules = discover_maven_modules(ws.file_tree.projects());
     let row_h = (base_lh * 1.24).round().max(26.0);
-    let mut y = body_top + 8.0;
+    let mut y = body_top + 8.0 - ws.left_panel_scroll_y_px;
     let x = panel_x + 8.0;
     let w = (panel_w - 17.0).max(80.0);
 
@@ -607,6 +631,7 @@ fn render_maven_left_panel(
             ui_style,
             ui_bold,
             x,
+            body_top,
             &mut y,
             max_y,
             w,
@@ -619,7 +644,7 @@ fn render_maven_left_panel(
     }
 
     for module in modules {
-        if y + row_h > max_y - 8.0 {
+        if y > max_y - 8.0 {
             break;
         }
         render_maven_goal_list(
@@ -631,6 +656,7 @@ fn render_maven_left_panel(
             ui_style,
             ui_bold,
             x,
+            body_top,
             &mut y,
             max_y,
             w,
@@ -653,6 +679,7 @@ fn render_maven_goal_list(
     ui_style: TextStyle,
     ui_bold: TextStyle,
     x: f32,
+    body_top: f32,
     y: &mut f32,
     max_y: f32,
     w: f32,
@@ -662,101 +689,113 @@ fn render_maven_goal_list(
     out: &mut FrameUiOutput,
 ) {
     // Module Header
-    layer.bg_quads.push(QuadInstance::rounded(
-        x,
-        *y,
-        w,
-        row_h,
-        5.0,
-        Rgba::from_hex(0x161D2A, 1.0),
-        0.0,
-        Rgba::TRANSPARENT,
-    ));
-    draw_icon(
-        layer,
-        VectorIcon::Maven,
-        x + 8.0,
-        (*y + (row_h - 14.0) * 0.5).round(),
-        14.0,
-        Rgba::from_hex(0xF97316, 1.0),
-    );
-    let hdr_txt = fit_text_ellipsis(
-        shaper,
-        &format!("{module_title} · Lifecycle"),
-        ui_bold,
-        (w - 32.0).max(24.0),
-    );
-    shaper.shape_styled(
-        &hdr_txt,
-        ui_bold,
-        x + 27.0,
-        *y,
-        row_h,
-        x + 24.0,
-        x + w - 6.0,
-        TAB_SPACES,
-        theme.fg_primary,
-        &mut layer.mono_glyphs,
-        &mut layer.color_glyphs,
-    );
-    *y += row_h + 3.0;
-
-    if include_version_check && *y + row_h <= max_y {
-        let vr = Rect::new(x + 6.0, *y, w - 6.0, row_h);
-        let vhov = vr.contains(hud.mouse_x, hud.mouse_y);
-        if vhov {
-            layer.bg_quads.push(QuadInstance::rounded(
-                vr.x,
-                vr.y,
-                vr.w,
-                vr.h,
-                5.0,
-                theme.bg_hover,
-                0.0,
-                Rgba::TRANSPARENT,
-            ));
-        }
+    if *y + row_h >= body_top && *y <= max_y {
+        layer.bg_quads.push(QuadInstance::rounded(
+            x,
+            *y,
+            w,
+            row_h,
+            5.0,
+            Rgba::from_hex(0x161D2A, 1.0),
+            0.0,
+            Rgba::TRANSPARENT,
+        ));
         draw_icon(
             layer,
-            VectorIcon::Terminal,
-            vr.x + 8.0,
-            (vr.y + (row_h - 13.0) * 0.5).round(),
-            13.0,
-            theme.success,
+            VectorIcon::Maven,
+            x + 8.0,
+            (*y + (row_h - 14.0) * 0.5).round(),
+            14.0,
+            Rgba::from_hex(0xF97316, 1.0),
+        );
+        let hdr_txt = fit_text_ellipsis(
+            shaper,
+            &format!("{module_title} · Lifecycle"),
+            ui_bold,
+            (w - 32.0).max(24.0),
         );
         shaper.shape_styled(
-            "mvn -v (检查 Maven 环境)",
-            ui_style,
-            vr.x + 26.0,
-            vr.y,
+            &hdr_txt,
+            ui_bold,
+            x + 27.0,
+            *y,
             row_h,
-            vr.x + 24.0,
-            vr.x + vr.w - 6.0,
+            x + 24.0,
+            x + w - 6.0,
             TAB_SPACES,
-            if vhov {
-                theme.fg_primary
-            } else {
-                theme.fg_secondary
-            },
+            theme.fg_primary,
             &mut layer.mono_glyphs,
             &mut layer.color_glyphs,
         );
-        out.hit_regions.push((
-            vr,
-            UiAction::RunMavenGoal {
-                dir: dir.to_path_buf(),
-                goal: "-v".into(),
-            },
-        ));
+    }
+    *y += row_h + 3.0;
+
+    if include_version_check {
+        if *y + row_h >= body_top && *y <= max_y {
+            let vr = Rect::new(x + 6.0, *y, w - 6.0, row_h);
+            let vhov = hud.mouse_y >= body_top && vr.contains(hud.mouse_x, hud.mouse_y);
+            if vhov {
+                layer.bg_quads.push(QuadInstance::rounded(
+                    vr.x,
+                    vr.y,
+                    vr.w,
+                    vr.h,
+                    5.0,
+                    theme.bg_hover,
+                    0.0,
+                    Rgba::TRANSPARENT,
+                ));
+            }
+            draw_icon(
+                layer,
+                VectorIcon::Terminal,
+                vr.x + 8.0,
+                (vr.y + (row_h - 13.0) * 0.5).round(),
+                13.0,
+                theme.success,
+            );
+            shaper.shape_styled(
+                "mvn -v (检查 Maven 环境)",
+                ui_style,
+                vr.x + 26.0,
+                vr.y,
+                row_h,
+                vr.x + 24.0,
+                vr.x + vr.w - 6.0,
+                TAB_SPACES,
+                if vhov {
+                    theme.fg_primary
+                } else {
+                    theme.fg_secondary
+                },
+                &mut layer.mono_glyphs,
+                &mut layer.color_glyphs,
+            );
+            if vr.y + vr.h > body_top {
+                let hy = vr.y.max(body_top);
+                let hh = (vr.y + vr.h - hy).max(0.0);
+                out.hit_regions.push((
+                    Rect::new(vr.x, hy, vr.w, hh),
+                    UiAction::RunMavenGoal {
+                        dir: dir.to_path_buf(),
+                        goal: "-v".into(),
+                    },
+                ));
+            }
+        }
         *y += row_h + 1.0;
     }
 
     for goal in MAVEN_LIFECYCLE_GOALS {
-        if *y + row_h > max_y - 4.0 {
+        if *y > max_y - 4.0 {
             break;
         }
+        if *y + row_h < body_top {
+            *y += row_h + 1.0;
+            continue;
+        }
         let gr = Rect::new(x + 6.0, *y, w - 6.0, row_h);
-        let ghov = gr.contains(hud.mouse_x, hud.mouse_y);
+        let ghov = hud.mouse_y >= body_top && gr.contains(hud.mouse_x, hud.mouse_y);
         if ghov {
             layer.bg_quads.push(QuadInstance::rounded(
                 gr.x,
@@ -798,13 +837,17 @@ fn render_maven_goal_list(
             &mut layer.mono_glyphs,
             &mut layer.color_glyphs,
         );
-        out.hit_regions.push((
-            gr,
-            UiAction::RunMavenGoal {
-                dir: dir.to_path_buf(),
-                goal: goal.to_string(),
-            },
-        ));
+        if gr.y + gr.h > body_top {
+            let hy = gr.y.max(body_top);
+            let hh = (gr.y + gr.h - hy).max(0.0);
+            out.hit_regions.push((
+                Rect::new(gr.x, hy, gr.w, hh),
+                UiAction::RunMavenGoal {
+                    dir: dir.to_path_buf(),
+                    goal: goal.to_string(),
+                },
+            ));
+        }
         *y += row_h + 1.0;
     }
 }
@@ -905,6 +948,7 @@ pub fn render_bottom_dock(
     scene: &mut SceneBatch,
     out: &mut FrameUiOutput,
 ) {
+    out.bottom_dock_rect = Some(rect);
     let layer = scene.push_layer(Some(rect.to_scissor()));
     layer.bg_quads.push(QuadInstance::solid(
         rect.x,
@@ -1131,8 +1175,13 @@ fn render_terminal_body(
     let max_lines = (log_h / line_h).floor().max(1.0) as usize;
 
     let lines = &ws.terminal.output_lines;
-    let start_idx = lines.len().saturating_sub(max_lines);
-    for (i, line) in lines[start_idx..].iter().enumerate() {
+    let clamped_off = ws
+        .terminal
+        .scroll_offset_lines
+        .min(lines.len().saturating_sub(1));
+    let end_idx = lines.len().saturating_sub(clamped_off);
+    let start_idx = end_idx.saturating_sub(max_lines);
+    for (i, line) in lines[start_idx..end_idx].iter().enumerate() {
         let ly = area.y + 4.0 + (i as f32) * line_h;
         let is_prompt = line.starts_with("$ ") || line.contains(" $ ");
         let is_meta = line.starts_with("[Terminal]");
@@ -1159,23 +1208,69 @@ fn render_terminal_body(
 
     // Bottom interactive command input box
     let input_y = area.y + area.h - input_bar_h - 3.0;
-    let run_rx = draw_pill_button(
+    let mut btn_rx = area.x + area.w - 10.0;
+    btn_rx = draw_pill_button(
         layer,
         shaper,
         theme,
         ui_bold,
-        area.x + area.w - 10.0,
+        btn_rx,
         input_y + 2.0,
         input_bar_h - 4.0,
-        if ws.terminal.running { "运行中..." } else { "执行" },
+        "执行",
         !ws.terminal.input_line.trim().is_empty(),
         hud.mouse_x,
         hud.mouse_y,
         UiAction::SubmitTerminalCommand,
         &mut out.hit_regions,
-    ) - 8.0;
+    ) - 6.0;
 
-    let box_r = Rect::new(area.x + 10.0, input_y + 1.0, (run_rx - area.x - 10.0).max(80.0), input_bar_h - 2.0);
+    if ws.terminal.running {
+        let stop_lbl = "停止";
+        let stw = shaper.x_offset_for_styled_byte(stop_lbl, ui_bold, stop_lbl.len(), TAB_SPACES);
+        let sw = (stw + 18.0).round();
+        let stop_r = Rect::new(btn_rx - sw, input_y + 2.0, sw, input_bar_h - 4.0);
+        let shov = stop_r.contains(hud.mouse_x, hud.mouse_y);
+        layer.bg_quads.push(QuadInstance::rounded(
+            stop_r.x,
+            stop_r.y,
+            stop_r.w,
+            stop_r.h,
+            5.0,
+            if shov {
+                Rgba::from_hex(0x5C1D24, 1.0)
+            } else {
+                theme.danger_bg
+            },
+            1.0,
+            theme.danger,
+        ));
+        shaper.shape_styled(
+            stop_lbl,
+            ui_bold,
+            stop_r.x + 9.0,
+            stop_r.y,
+            stop_r.h,
+            stop_r.x,
+            stop_r.x + stop_r.w,
+            TAB_SPACES,
+            theme.danger,
+            &mut layer.fg_mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+        out.hit_regions
+            .push((stop_r, UiAction::StopTerminalCommand));
+        btn_rx = stop_r.x - 8.0;
+    } else {
+        btn_rx -= 2.0;
+    }
+
+    let box_r = Rect::new(
+        area.x + 10.0,
+        input_y + 1.0,
+        (btn_rx - area.x - 10.0).max(80.0),
+        input_bar_h - 2.0,
+    );
     let focused = ws.terminal.input_focused;
     layer.bg_quads.push(QuadInstance::rounded(
         box_r.x,
@@ -1193,17 +1288,15 @@ fn render_terminal_body(
     ));
 
     let cwd = ws.active_working_dir();
-    let prompt_str = if focused {
-        format!("{} $ {}▏", short_dir(&cwd), ws.terminal.input_line)
-    } else if ws.terminal.input_line.is_empty() {
+    let prompt_str = if focused || !ws.terminal.input_line.is_empty() {
+        format!("{} $ {}", short_dir(&cwd), ws.terminal.input_line)
+    } else {
         format!(
             "{} $ 点击此处输入命令并按 Enter 执行，或点击右上角「打开本地系统终端」",
             short_dir(&cwd)
         )
-    } else {
-        format!("{} $ {}", short_dir(&cwd), ws.terminal.input_line)
     };
-    shaper.shape_styled(
+    let pen_x = shaper.shape_styled(
         &prompt_str,
         if focused || !ws.terminal.input_line.is_empty() {
             mono_style
@@ -1224,6 +1317,16 @@ fn render_terminal_body(
         &mut layer.mono_glyphs,
         &mut layer.color_glyphs,
     );
+    if focused && hud.cursor_visible && pen_x <= box_r.x + box_r.w - 6.0 {
+        let ch = (box_r.h - 8.0).max(12.0);
+        layer.fg_quads.push(QuadInstance::solid(
+            pen_x.round(),
+            (box_r.y + (box_r.h - ch) * 0.5).round(),
+            2.0,
+            ch,
+            theme.accent,
+        ));
+    }
     out.hit_regions.push((box_r, UiAction::FocusTerminalInput));
 }
 
@@ -1241,6 +1344,7 @@ pub fn render_right_dock(
     scene: &mut SceneBatch,
     out: &mut FrameUiOutput,
 ) {
+    out.right_dock_rect = Some(rect);
     let layer = scene.push_layer(Some(rect.to_scissor()));
     layer.bg_quads.push(QuadInstance::solid(
         rect.x,

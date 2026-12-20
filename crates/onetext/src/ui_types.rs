@@ -111,6 +111,7 @@ pub enum UiAction {
     OpenNativeTerminal(Option<PathBuf>),
     FocusTerminalInput,
     SubmitTerminalCommand,
+    StopTerminalCommand,
     ClearTerminalOutput,
     RunMavenGoal {
         dir: PathBuf,
@@ -221,6 +222,8 @@ pub struct TelemetryHud {
 #[derive(Clone, Debug, Default)]
 pub struct FrameUiOutput {
     pub sidebar_rect: Option<Rect>,
+    pub bottom_dock_rect: Option<Rect>,
+    pub right_dock_rect: Option<Rect>,
     pub panes: Vec<PaneLayout>,
     pub hit_regions: Vec<(Rect, UiAction)>,
     pub context_regions: Vec<(Rect, ContextTarget)>,

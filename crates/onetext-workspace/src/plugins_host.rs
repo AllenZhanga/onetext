@@ -12,6 +12,8 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
 use crate::file_tree::ProjectRoot;
@@ -255,7 +257,10 @@ pub struct TerminalPluginHost {
     pub input_line: String,
     pub input_focused: bool,
     pub output_lines: Vec<String>,
+    /// Lines scrolled up from the bottom of `output_lines` (`0` = pinned to latest output).
+    pub scroll_offset_lines: usize,
     pub running: bool,
+    active_pid: Arc<AtomicU32>,
     rx: Option<Receiver<TerminalMsg>>,
 }
 
@@ -267,6 +272,12 @@ enum TerminalMsg {
 impl Default for TerminalPluginHost {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for TerminalPluginHost {
+    fn drop(&mut self) {
+        self.terminate_active_process_tree();
     }
 }
 
@@ -285,17 +296,58 @@ impl TerminalPluginHost {
                 welcome,
                 "提示: 点击右上角「打开本地系统终端」可拉起系统原生终端，或在下方输入命令按 Enter 直接执行。".into(),
             ],
+            scroll_offset_lines: 0,
             running: false,
+            active_pid: Arc::new(AtomicU32::new(0)),
             rx: None,
         }
     }
 
     pub fn clear_output(&mut self) {
         self.output_lines.clear();
+        self.scroll_offset_lines = 0;
         self.push_line(format!(
             "[Terminal] {} · {}",
             self.env.os_label, self.env.native_terminal_label
         ));
+    }
+
+    fn terminate_active_process_tree(&self) -> bool {
+        let pid = self.active_pid.swap(0, Ordering::SeqCst);
+        if pid == 0 {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            // Negative PID targets the entire process group created via `process_group(0)`
+            let pgid = format!("-{pid}");
+            let _ = Command::new("kill")
+                .args(["-TERM", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        true
+    }
+
+    /// Stops any currently running background command cleanly (`Ctrl+C` / `[停止]` button).
+    pub fn stop_running_command(&mut self) {
+        if self.terminate_active_process_tree() || self.running {
+            self.running = false;
+            self.rx = None;
+            self.push_line("[已终止当前运行命令]".into());
+            self.scroll_offset_lines = 0;
+        }
     }
 
     fn push_line(&mut self, line: String) {
@@ -330,6 +382,7 @@ impl TerminalPluginHost {
             }
         }
         if finished {
+            self.active_pid.store(0, Ordering::SeqCst);
             self.running = false;
             self.rx = None;
         }
@@ -416,6 +469,10 @@ impl TerminalPluginHost {
         if trimmed.is_empty() {
             return;
         }
+        // Prevent orphan background processes if a previous command was still running
+        let _ = self.terminate_active_process_tree();
+        self.scroll_offset_lines = 0;
+
         let target_dir = if cwd.is_dir() {
             cwd.to_path_buf()
         } else {
@@ -426,6 +483,8 @@ impl TerminalPluginHost {
         let cmd_owned = trimmed.to_string();
         let shell_prog = self.env.shell_program.clone();
         let (tx, rx) = mpsc::channel();
+        let pid_slot = Arc::new(AtomicU32::new(0));
+        self.active_pid = Arc::clone(&pid_slot);
         self.running = true;
         self.rx = Some(rx);
 
@@ -446,8 +505,10 @@ impl TerminalPluginHost {
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
+                    use std::os::unix::process::CommandExt;
                     let mut c = Command::new(&shell_prog);
                     c.args(["-c", &cmd_owned]);
+                    c.process_group(0);
                     c
                 }
             };
@@ -460,23 +521,30 @@ impl TerminalPluginHost {
 
             match command.spawn() {
                 Ok(mut child) => {
-                    if let Some(err_pipe) = child.stderr.take() {
+                    pid_slot.store(child.id(), Ordering::SeqCst);
+                    let err_join = child.stderr.take().map(|err_pipe| {
                         let tx_err = tx.clone();
                         std::thread::spawn(move || {
                             for line in BufReader::new(err_pipe).lines().map_while(Result::ok) {
                                 let _ = tx_err.send(TerminalMsg::Line(line));
                             }
-                        });
-                    }
+                        })
+                    });
                     if let Some(out_pipe) = child.stdout.take() {
                         for line in BufReader::new(out_pipe).lines().map_while(Result::ok) {
                             let _ = tx.send(TerminalMsg::Line(line));
                         }
                     }
+                    // Join stderr reader BEFORE sending Done so trailing compilation errors are never lost!
+                    if let Some(handle) = err_join {
+                        let _ = handle.join();
+                    }
                     let code = child.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(-1);
+                    pid_slot.store(0, Ordering::SeqCst);
                     let _ = tx.send(TerminalMsg::Done(code));
                 }
                 Err(e) => {
+                    pid_slot.store(0, Ordering::SeqCst);
                     let _ = tx.send(TerminalMsg::Line(format!("执行失败: {e}")));
                     let _ = tx.send(TerminalMsg::Done(-1));
                 }
@@ -543,4 +611,37 @@ fn extract_pom_artifact_id(pom_path: &Path) -> Option<String> {
     let end = search_slice[start..].find("</artifactId>")? + start;
     let id = search_slice[start..end].trim();
     (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Builds a safe Maven CLI command for `goal`, preferring project-local `mvnw` / `mvnw.cmd` Wrapper when present.
+pub fn resolve_maven_invocation(dir: &Path, goal: &str) -> String {
+    let safe_goal: String = goal
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+        .collect();
+    let final_goal = if safe_goal.is_empty() {
+        "compile"
+    } else {
+        safe_goal.as_str()
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        if dir.join("mvnw.cmd").is_file() {
+            return format!(".\\mvnw.cmd {final_goal}");
+        }
+        if dir.parent().is_some_and(|p| p.join("mvnw.cmd").is_file()) {
+            return format!("..\\mvnw.cmd {final_goal}");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if dir.join("mvnw").is_file() {
+            return format!("./mvnw {final_goal}");
+        }
+        if dir.parent().is_some_and(|p| p.join("mvnw").is_file()) {
+            return format!(" ../mvnw {final_goal}").trim().to_string();
+        }
+    }
+    format!("mvn {final_goal}")
 }

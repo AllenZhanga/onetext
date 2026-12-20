@@ -171,7 +171,7 @@ fn render_image_viewer_pane(
         rx,
         btn_y,
         btn_h,
-        "−",
+        "-",
         false,
         mouse_x,
         mouse_y,
@@ -637,7 +637,7 @@ fn render_plugin_detail_page(
 
         if plug.builtin {
             shaper.shape_styled(
-                "✓ 系统内置插件",
+                "已内置",
                 ui_style,
                 bx + 4.0,
                 btn_y,

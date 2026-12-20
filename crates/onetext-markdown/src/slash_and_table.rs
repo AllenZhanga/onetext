@@ -40,7 +40,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         id: "todo",
         label: "待办事项  To-do List",
-        badge: "[✓]",
+        badge: "[x]",
         keywords: "todo task checkbox check daiban db 待办 复选",
         template: "- [ ] ",
         cursor_offset: 6,

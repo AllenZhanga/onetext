@@ -266,12 +266,7 @@ pub fn render_top_tab_bar(
             },
         );
         let is_active = tab_id == active_doc_id;
-        let label = if dirty {
-            format!("{title} ●")
-        } else {
-            title
-        };
-        let text_w = shaper.x_offset_for_styled_byte(&label, ui_style, label.len(), TAB_SPACES);
+        let text_w = shaper.x_offset_for_styled_byte(&title, ui_style, title.len(), TAB_SPACES);
         let tab_w = (text_w + 52.0).clamp(98.0, 224.0);
         let tab_rect = Rect::new(tab_x, 4.0, tab_w, tab_bar_h - 5.0);
         let hovered = tab_rect.contains(hud.mouse_x, hud.mouse_y);
@@ -312,7 +307,7 @@ pub fn render_top_tab_bar(
         );
 
         shaper.shape_styled(
-            &label,
+            &title,
             if is_active { ui_bold_style } else { ui_style },
             tab_rect.x + 26.0,
             tab_rect.y,
@@ -339,8 +334,20 @@ pub fn render_top_tab_bar(
             16.0,
             16.0,
         );
-        if is_active || hovered {
-            let close_hov = close_rect.contains(hud.mouse_x, hud.mouse_y);
+        let close_hov = close_rect.contains(hud.mouse_x, hud.mouse_y);
+        if dirty && !close_hov && !hovered {
+            // Crisp VS Code-style 7px GPU SDF dirty indicator dot (never renders giant font `●`!)
+            chrome.fg_quads.push(QuadInstance::rounded(
+                (close_rect.x + 4.5).round(),
+                (close_rect.y + 4.5).round(),
+                7.0,
+                7.0,
+                3.5,
+                theme.accent,
+                0.0,
+                Rgba::TRANSPARENT,
+            ));
+        } else if is_active || hovered {
             if close_hov {
                 chrome.bg_quads.push(QuadInstance::rounded(
                     close_rect.x,

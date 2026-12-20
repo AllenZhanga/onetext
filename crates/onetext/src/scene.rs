@@ -19,7 +19,8 @@ use crate::docks::{
     ACTIVITY_BAR_W, render_activity_bar, render_activity_tooltip, render_bottom_dock,
     render_extensible_left_panel, render_right_dock,
 };
-use crate::menus::{render_active_modal, render_overlay_menus};
+use crate::menus::render_overlay_menus;
+use crate::modals::render_active_modal;
 use crate::sidebar::render_sidebar;
 use crate::theme::Theme;
 use crate::ui_types::{
@@ -1246,7 +1247,7 @@ impl WorkspaceSceneBuilder {
                     1.0,
                     Rgba::from_hex(0x2A344A, 1.0),
                 ));
-                let label = format!("🖼 图片预览: {alt} ({url})");
+                let label = format!("[图片] {alt} ({url})");
                 shaper.shape_styled(
                     &label,
                     TextStyle::sans(base_font_px * 0.95, false, false),
@@ -1508,19 +1509,28 @@ impl WorkspaceSceneBuilder {
                         },
                     ));
                     if *checked {
-                        shaper.shape_styled(
-                            "✓",
-                            TextStyle::sans(box_sz * 0.82, true, false),
-                            cb_rect.x + 2.0,
-                            cb_rect.y - 1.0,
-                            cb_rect.h,
-                            clip_min,
-                            clip_max,
-                            TAB_SPACES,
-                            Rgba::from_hex(0x0B0F17, 1.0),
-                            &mut layer.fg_mono_glyphs,
-                            &mut layer.color_glyphs,
-                        );
+                        // Crisp 100% GPU geometric checkmark inside checkbox (zero missing-glyph tofu!)
+                        let ck_col = Rgba::from_hex(0x0B0F17, 1.0);
+                        let bx = cb_rect.x;
+                        let by = cb_rect.y;
+                        for (dx, dy, w, h) in [
+                            (3.2, 8.2, 2.2, 2.2),
+                            (4.8, 9.8, 2.2, 2.2),
+                            (6.6, 8.0, 2.2, 2.2),
+                            (8.4, 6.2, 2.2, 2.2),
+                            (10.2, 4.4, 2.2, 2.2),
+                        ] {
+                            layer.fg_quads.push(QuadInstance::rounded(
+                                bx + dx,
+                                by + dy,
+                                w,
+                                h,
+                                0.9,
+                                ck_col,
+                                0.0,
+                                Rgba::TRANSPARENT,
+                            ));
+                        }
                         text_tint = Rgba::from_hex(0x64748B, 1.0);
                     }
                     out.hit_regions

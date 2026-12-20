@@ -32,7 +32,7 @@ pub use file_tree::{FileTree, FlatTreeEntry, ProjectRoot};
 pub use finder::{FuzzyMatch, fuzzy_match_files, fuzzy_match_multi_projects};
 pub use plugins_host::{
     DetectedTerminalEnv, MAVEN_LIFECYCLE_GOALS, MavenProjectModule, TerminalPluginHost,
-    discover_maven_modules,
+    discover_maven_modules, resolve_maven_invocation,
 };
 
 /// Resolves the cross-platform persistent user config directory for OneText
@@ -197,6 +197,7 @@ pub struct Workspace {
     pub terminal: TerminalPluginHost,
     pub sidebar_visible: bool,
     pub sidebar_width_px: f32,
+    pub left_panel_scroll_y_px: f32,
 
     documents: Vec<Document>,
     next_doc_seq: usize,
@@ -224,6 +225,7 @@ impl Workspace {
             terminal: TerminalPluginHost::new(),
             sidebar_visible: true,
             sidebar_width_px: 260.0,
+            left_panel_scroll_y_px: 0.0,
             documents: Vec::new(),
             next_doc_seq: 1,
             tabs: Vec::new(),
@@ -330,6 +332,9 @@ impl Workspace {
         if self.sidebar_visible && self.docks.active_left_panel == panel_id {
             self.sidebar_visible = false;
         } else {
+            if self.docks.active_left_panel != panel_id {
+                self.left_panel_scroll_y_px = 0.0;
+            }
             self.docks.active_left_panel = panel_id.to_string();
             self.sidebar_visible = true;
         }
@@ -1782,6 +1787,58 @@ mod tests {
         ws.active_doc_mut().unwrap().insert_text("追加第二段\n");
         assert!(ws.active_doc_mut().unwrap().save_to_disk().unwrap());
         assert!(fs::read_to_string(&saved_path).unwrap().contains("追加第二段"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn terminal_async_stdout_stderr_capture_and_mvnw_detection() {
+        let tmp = std::env::temp_dir().join(format!(
+            "onetext_term_mvnw_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let sub = tmp.join("order-service");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            sub.join("pom.xml"),
+            "<project><parent><artifactId>root</artifactId></parent><artifactId>order-api</artifactId></project>",
+        )
+        .unwrap();
+        #[cfg(not(target_os = "windows"))]
+        fs::write(tmp.join("mvnw"), "#!/bin/sh\n").unwrap();
+
+        // 1. Maven module discovery skips `<parent>` artifactId and detects `../mvnw`
+        let mods = discover_maven_modules(&[ProjectRoot::from_dir(tmp.clone())]);
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].display_name, "order-api");
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(resolve_maven_invocation(&sub, "package"), "../mvnw package");
+
+        // 2. Async command captures BOTH stdout and trailing stderr before completion
+        let mut host = TerminalPluginHost::new();
+        host.run_command_async("echo out_ok && echo err_tail >&2", &tmp);
+        for _ in 0..80 {
+            let _ = host.poll_output();
+            if !host.running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(!host.running);
+        assert!(host.output_lines.iter().any(|l| l.contains("out_ok")));
+        assert!(host.output_lines.iter().any(|l| l.contains("err_tail")));
+
+        // 3. Long-running background command can be stopped cleanly via `stop_running_command()`
+        #[cfg(unix)]
+        {
+            host.run_command_async("sleep 30", &tmp);
+            assert!(host.running);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            host.stop_running_command();
+            assert!(!host.running);
+            assert!(host.output_lines.iter().any(|l| l.contains("已终止当前运行命令")));
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

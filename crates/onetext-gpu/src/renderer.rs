@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use winit::window::Window;
 
 use crate::atlas::{COLOR_ATLAS_DIM, MONO_ATLAS_DIM, TextShaper};
@@ -134,7 +134,7 @@ pub struct GpuRenderer {
 
     textures: Vec<RegisteredTexture>,
     image_path_cache: FxHashMap<PathBuf, u32>,
-    failed_image_paths: FxHashSet<PathBuf>,
+    failed_image_paths: FxHashMap<PathBuf, u64>,
 
     quad_buf: DynamicInstanceBuffer,
     mono_glyph_buf: DynamicInstanceBuffer,
@@ -691,7 +691,7 @@ impl GpuRenderer {
             color_atlas_bg,
             textures,
             image_path_cache: FxHashMap::default(),
-            failed_image_paths: FxHashSet::default(),
+            failed_image_paths: FxHashMap::default(),
             quad_buf,
             mono_glyph_buf,
             color_glyph_buf,
@@ -755,14 +755,18 @@ impl GpuRenderer {
         if let Some(&id) = self.image_path_cache.get(path) {
             return self.textures.get(id as usize).map(|t| t.handle);
         }
-        if self.failed_image_paths.contains(path) {
+        let cur_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if self.failed_image_paths.get(path).copied() == Some(cur_len) {
             return None;
         }
 
         let decoded = match image::open(path) {
-            Ok(img) => img,
+            Ok(img) => {
+                self.failed_image_paths.remove(path);
+                img
+            }
             Err(_) => {
-                self.failed_image_paths.insert(path.to_path_buf());
+                self.failed_image_paths.insert(path.to_path_buf(), cur_len);
                 return None;
             }
         };
@@ -775,7 +779,7 @@ impl GpuRenderer {
         let rgba = capped.to_rgba8();
         let (w, h) = rgba.dimensions();
         if w == 0 || h == 0 {
-            self.failed_image_paths.insert(path.to_path_buf());
+            self.failed_image_paths.insert(path.to_path_buf(), cur_len);
             return None;
         }
 
@@ -1114,7 +1118,41 @@ impl GpuRenderer {
             self.device.poll(wgpu::Maintain::Wait);
         }
 
+        // Bound GPU VRAM consumption when browsing large image folders (evict after GPU submission)
+        const MAX_CACHED_TEXTURES: usize = 50;
+        if self.textures.len() > MAX_CACHED_TEXTURES {
+            self.evict_user_file_textures();
+        }
+
         Ok(())
+    }
+
+    fn evict_user_file_textures(&mut self) {
+        let mut embedded_entries: Vec<(PathBuf, u32)> = self
+            .image_path_cache
+            .iter()
+            .filter(|(k, _)| k.to_string_lossy().starts_with("::embedded::"))
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        embedded_entries.sort_by_key(|(_, id)| *id);
+
+        let mut old_slots: Vec<Option<RegisteredTexture>> =
+            self.textures.drain(..).map(Some).collect();
+        let mut new_textures = Vec::with_capacity(1 + embedded_entries.len());
+        if let Some(Some(fallback)) = old_slots.get_mut(0).map(Option::take) {
+            new_textures.push(fallback);
+        }
+        self.image_path_cache.clear();
+
+        for (path, old_id) in embedded_entries {
+            if let Some(Some(mut reg)) = old_slots.get_mut(old_id as usize).map(Option::take) {
+                let new_id = new_textures.len() as u32;
+                reg.handle.texture_id = new_id;
+                new_textures.push(reg);
+                self.image_path_cache.insert(path, new_id);
+            }
+        }
+        self.textures = new_textures;
     }
 
     pub fn persist_pipeline_cache_once(&mut self) {
