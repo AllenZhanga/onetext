@@ -626,12 +626,7 @@ impl OneTextApp {
             if ws.docks.active_bottom_panel == "onetext.terminal" {
                 let line_step = (dy / (metrics.line_height_px as f64).max(12.0)).round() as isize;
                 if line_step != 0 {
-                    let max_off = ws.terminal.output_lines.len().saturating_sub(1);
-                    // `dy < 0` means wheel up -> increase `scroll_offset_lines` into older output
-                    let next = (ws.terminal.scroll_offset_lines as isize - line_step)
-                        .clamp(0, max_off as isize)
-                        as usize;
-                    ws.terminal.scroll_offset_lines = next;
+                    ws.terminal.scroll_lines(line_step);
                     if let Some(ref win) = self.window {
                         win.request_redraw();
                     }

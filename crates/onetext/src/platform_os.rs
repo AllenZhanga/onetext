@@ -18,6 +18,7 @@ pub(crate) enum AppUserEvent {
     FallbackInAppSaveAs(DocId),
     DialogCancelled,
     CollabWakeup,
+    TerminalWakeup,
 }
 
 pub(crate) fn install_crash_diagnostic_hook() {

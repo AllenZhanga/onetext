@@ -157,6 +157,9 @@ impl WorkspaceSceneBuilder {
                     &mut out,
                 );
             } else {
+                if ws.docks.active_left_panel == "onetext.maven" && !ws.maven.initialized {
+                    ws.maven.refresh(ws.file_tree.projects());
+                }
                 render_extensible_left_panel(
                     ws,
                     &theme,
@@ -867,13 +870,27 @@ impl WorkspaceSceneBuilder {
         // Collapsible Bottom Panel Dock (`Ctrl+J`) & Right Auxiliary Dock (`Ctrl+Alt+B`)
         // ====================================================================
         if ws.docks.bottom_visible && bottom_dock_h > 40.0 {
+            let bottom_rect = Rect::new(panes_area_x, main_y + panes_area_h, panes_area_w, bottom_dock_h);
+            if ws.docks.active_bottom_panel == "onetext.terminal" {
+                let strip_h = (base_lh + 10.0).round().max(30.0);
+                let term_mono_px = (base_metrics.font_size_px * 0.90).clamp(11.5, 16.0);
+                let term_metrics = shaper.style_metrics(TextStyle::mono(term_mono_px));
+                let term_line_h = term_metrics.line_height_px.max(15.0);
+                let term_cell_w = term_metrics.cell_width_px.max(6.0);
+                let body_w = (bottom_rect.w - 20.0).max(120.0);
+                let body_h = (bottom_rect.h - strip_h - 10.0).max(40.0);
+                let cols = ((body_w / term_cell_w).floor() as u16).clamp(20, 400);
+                let rows = ((body_h / term_line_h).floor() as u16).clamp(4, 200);
+                ws.terminal.resize_pty(rows, cols);
+                ws.ensure_terminal_started();
+            }
             render_bottom_dock(
                 ws,
                 &theme,
                 shaper,
                 ui_style,
                 ui_bold_style,
-                Rect::new(panes_area_x, main_y + panes_area_h, panes_area_w, bottom_dock_h),
+                bottom_rect,
                 base_lh,
                 &hud,
                 scene,

@@ -9,6 +9,7 @@ mod extension;
 mod file_inspect;
 mod file_tree;
 mod finder;
+mod maven;
 mod outline;
 mod plugins_host;
 mod project_search;
@@ -42,11 +43,14 @@ pub use file_inspect::{
 };
 pub use file_tree::{FileTree, FlatTreeEntry, ProjectRoot};
 pub use finder::{FuzzyMatch, fuzzy_match_files, fuzzy_match_multi_projects};
-pub use outline::{OutlineItem, active_outline_index, extract_document_outline};
-pub use plugins_host::{
-    DetectedTerminalEnv, MAVEN_LIFECYCLE_GOALS, MavenProjectModule, TerminalPluginHost,
-    discover_maven_modules, resolve_maven_invocation,
+pub use maven::{
+    MAVEN_LIFECYCLE_GOALS, MavenDependency, MavenExplorerState, MavenPluginEntry,
+    MavenProjectModule, MavenProjectNode, discover_maven_modules, discover_maven_projects,
+    parse_pom_xml, resolve_maven_invocation,
 };
+pub use outline::{OutlineItem, active_outline_index, extract_document_outline};
+pub use plugins_host::{DetectedTerminalEnv, TerminalPluginHost};
+pub use vt100;
 pub use project_search::{
     InMemoryDocOverlay, ProjectSearchHit, ProjectSearchState, SearchInputField, replace_all_in_text,
 };
@@ -222,6 +226,7 @@ pub struct Workspace {
     pub extensions: ExtensionRegistry,
     pub docks: WorkbenchDockState,
     pub terminal: TerminalPluginHost,
+    pub maven: MavenExplorerState,
     pub project_search: ProjectSearchState,
     pub collab: WorkspaceCollabHub,
     pub sidebar_visible: bool,
@@ -253,6 +258,7 @@ impl Workspace {
             extensions: ExtensionRegistry::new(config_dir),
             docks: WorkbenchDockState::default(),
             terminal: TerminalPluginHost::new(),
+            maven: MavenExplorerState::new(),
             project_search: ProjectSearchState::new(),
             collab: WorkspaceCollabHub::new(config_dir),
             sidebar_visible: true,
@@ -302,17 +308,18 @@ impl Workspace {
 
     /// Mounts a project directory alongside existing open projects and immediately persists workspace state.
     pub fn add_project_dir(&mut self, dir: PathBuf) -> Option<PathBuf> {
-        let added = self.file_tree.add_project(dir)?;
-        self.sidebar_visible = true;
-        self.docks.active_left_panel = "onetext.explorer".into();
-        let name = added
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("项目")
-            .to_string();
-        self.status_notice = Some(format!("已打开项目: {name}"));
-        self.persist_now();
-        Some(added)
+        self.file_tree.add_project(dir).inspect(|added| {
+            self.maven.refresh(self.file_tree.projects());
+            self.sidebar_visible = true;
+            self.docks.active_left_panel = "onetext.explorer".into();
+            let name = added
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("项目")
+                .to_string();
+            self.status_notice = Some(format!("已打开项目: {name}"));
+            self.persist_now();
+        })
     }
 
     // ========================================================================
@@ -375,6 +382,11 @@ impl Workspace {
         self.persist_now();
     }
 
+    pub fn ensure_terminal_started(&mut self) {
+        let dir = self.active_working_dir();
+        self.terminal.ensure_started(&dir);
+    }
+
     pub fn toggle_bottom_dock(&mut self) {
         if !self.extensions.has_panels_in_slot(DockSlot::BottomPanel) {
             return;
@@ -382,6 +394,9 @@ impl Workspace {
         self.docks.bottom_visible = !self.docks.bottom_visible;
         if !self.docks.bottom_visible {
             self.terminal.input_focused = false;
+        } else if self.docks.active_bottom_panel == "onetext.terminal" {
+            self.ensure_terminal_started();
+            self.terminal.input_focused = true;
         }
         self.sanitize_dock_active_panels();
         self.persist_now();
@@ -390,6 +405,12 @@ impl Workspace {
     pub fn select_bottom_panel(&mut self, panel_id: &str) {
         self.docks.active_bottom_panel = panel_id.to_string();
         self.docks.bottom_visible = true;
+        if panel_id == "onetext.terminal" {
+            self.ensure_terminal_started();
+            self.terminal.input_focused = true;
+        } else {
+            self.terminal.input_focused = false;
+        }
         self.sanitize_dock_active_panels();
         self.persist_now();
     }
@@ -530,12 +551,13 @@ impl Workspace {
         }
     }
 
-    /// Opens the Bottom `Terminal` panel and runs `cmd` asynchronously in `dir`.
+    /// Opens the Bottom `Terminal` interactive PTY shell and runs `cmd` inside `dir`.
     pub fn run_terminal_command(&mut self, cmd: &str, custom_dir: Option<PathBuf>) {
         let dir = custom_dir.unwrap_or_else(|| self.active_working_dir());
         self.docks.active_bottom_panel = "onetext.terminal".into();
         self.docks.bottom_visible = true;
-        self.terminal.run_command_async(cmd, &dir);
+        self.terminal.input_focused = true;
+        self.terminal.run_command_in_shell(cmd, &dir);
         self.persist_now();
     }
 
@@ -548,6 +570,7 @@ impl Workspace {
             .to_string();
         let removed = self.file_tree.remove_project(project_path);
         if removed {
+            self.maven.refresh(self.file_tree.projects());
             self.status_notice = Some(format!("已从工作台移除项目: {name}（历史记录已保留）"));
             self.persist_now();
         }
@@ -1007,6 +1030,13 @@ impl Workspace {
         }
 
         self.file_tree.notify_external_write(&saved_path);
+        if saved_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("pom.xml"))
+        {
+            self.maven.refresh(self.file_tree.projects());
+        }
         self.sync_markdown_split_panes();
         self.persist_now();
 
@@ -2240,7 +2270,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_async_stdout_stderr_capture_and_mvnw_detection() {
+    fn terminal_pty_interactive_shell_and_maven_explorer_parsing() {
         let tmp = std::env::temp_dir().join(format!(
             "onetext_term_mvnw_test_{}",
             std::process::id()
@@ -2248,45 +2278,106 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         let sub = tmp.join("order-service");
         fs::create_dir_all(&sub).unwrap();
+        let root_pom = tmp.join("pom.xml");
         fs::write(
-            sub.join("pom.xml"),
-            "<project><parent><artifactId>root</artifactId></parent><artifactId>order-api</artifactId></project>",
+            &root_pom,
+            r#"<project>
+                <!-- root aggregator -->
+                <groupId>dev.onetext</groupId>
+                <artifactId>shop-parent</artifactId>
+                <version>1.0.0</version>
+                <packaging>pom</packaging>
+                <modules>
+                    <module>order-service</module>
+                </modules>
+                <profiles>
+                    <profile><id>dev</id></profile>
+                    <profile><id>prod</id></profile>
+                </profiles>
+            </project>"#,
+        )
+        .unwrap();
+        let sub_pom = sub.join("pom.xml");
+        fs::write(
+            &sub_pom,
+            r#"<project>
+                <parent><groupId>dev.onetext</groupId><artifactId>shop-parent</artifactId><version>1.0.0</version></parent>
+                <artifactId>order-api</artifactId>
+                <dependencies>
+                    <dependency>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-web</artifactId>
+                        <version>3.3.0</version>
+                        <scope>compile</scope>
+                    </dependency>
+                </dependencies>
+                <build>
+                    <plugins>
+                        <plugin>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-maven-plugin</artifactId>
+                        </plugin>
+                    </plugins>
+                </build>
+            </project>"#,
         )
         .unwrap();
         #[cfg(not(target_os = "windows"))]
         fs::write(tmp.join("mvnw"), "#!/bin/sh\n").unwrap();
 
-        // 1. Maven module discovery skips `<parent>` artifactId and detects `../mvnw`
-        let mods = discover_maven_modules(&[ProjectRoot::from_dir(tmp.clone())]);
-        assert_eq!(mods.len(), 1);
-        assert_eq!(mods[0].display_name, "order-api");
-        #[cfg(not(target_os = "windows"))]
-        assert_eq!(resolve_maven_invocation(&sub, "package"), "../mvnw package");
+        // 1. Rich recursive Maven Explorer parsing + wrapper & flags
+        let mut explorer = MavenExplorerState::new();
+        explorer.refresh(&[ProjectRoot::from_dir(tmp.clone())]);
+        assert_eq!(explorer.projects.len(), 1);
+        let root = &explorer.projects[0];
+        assert_eq!(root.artifact_id, "shop-parent");
+        assert_eq!(root.packaging, "pom");
+        assert_eq!(root.profiles, vec!["dev".to_string(), "prod".to_string()]);
+        assert_eq!(root.modules.len(), 1);
+        let child = &root.modules[0];
+        assert_eq!(child.artifact_id, "order-api");
+        assert_eq!(child.group_id, "dev.onetext");
+        assert_eq!(child.dependencies.len(), 1);
+        assert_eq!(child.dependencies[0].artifact_id, "spring-boot-starter-web");
+        assert!(
+            child
+                .plugins
+                .iter()
+                .any(|p| p.goals.contains(&"spring-boot:run".to_string()))
+        );
 
-        // 2. Async command captures BOTH stdout and trailing stderr before completion
+        explorer.skip_tests = true;
+        explorer.offline = true;
+        explorer.toggle_profile("prod");
+        let (cmd, work_dir) = explorer.build_command(&sub_pom, &sub, "package");
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(cmd.starts_with("./mvnw -f "), "unexpected cmd: {cmd}");
+            assert!(cmd.contains("package -DskipTests -o -Pprod"), "unexpected cmd: {cmd}");
+            assert_eq!(work_dir, tmp);
+            assert_eq!(resolve_maven_invocation(&sub, "package"), "../mvnw package");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(cmd.contains("package -DskipTests -o -Pprod"), "unexpected cmd: {cmd}");
+            let _ = work_dir;
+        }
+
+        // 2. Real interactive PTY shell runs commands and captures screen output
         let mut host = TerminalPluginHost::new();
-        host.run_command_async("echo out_ok && echo err_tail >&2", &tmp);
-        for _ in 0..80 {
+        host.ensure_started(&tmp);
+        assert!(host.is_alive(), "PTY shell should start cleanly");
+        host.write_input(b"echo ONETEXT_PTY_OK\r");
+        let mut saw_output = false;
+        for _ in 0..100 {
             let _ = host.poll_output();
-            if !host.running {
+            if host.visible_text().contains("ONETEXT_PTY_OK") {
+                saw_output = true;
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        assert!(!host.running);
-        assert!(host.output_lines.iter().any(|l| l.contains("out_ok")));
-        assert!(host.output_lines.iter().any(|l| l.contains("err_tail")));
-
-        // 3. Long-running background command can be stopped cleanly via `stop_running_command()`
-        #[cfg(unix)]
-        {
-            host.run_command_async("sleep 30", &tmp);
-            assert!(host.running);
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            host.stop_running_command();
-            assert!(!host.running);
-            assert!(host.output_lines.iter().any(|l| l.contains("已终止当前运行命令")));
-        }
+        assert!(saw_output, "expected PTY output, got:\n{}", host.visible_text());
 
         let _ = fs::remove_dir_all(&tmp);
     }

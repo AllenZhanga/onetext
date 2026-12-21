@@ -14,8 +14,10 @@ onetext-markdown = { path = "../onetext-markdown" }
 onetext-relay = { path = "../onetext-relay" }
 onetext-rope = { path = "../onetext-rope" }
 onetext-syntax = { path = "../onetext-syntax" }
+portable-pty.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
 unicode-width.workspace = true
+vt100.workspace = true

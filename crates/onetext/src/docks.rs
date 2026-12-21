@@ -3,15 +3,17 @@
 //!    + any installed plugin declaring `slot = "left"` (such as **`Maven`**).
 //! 2. VS Code-style Extensions Marketplace (`扩展`): Logo + Short Name + Concise Description;
 //!    clicking any item opens its full **Plugin Detail View** tab in the center pane.
-//! 3. Left **`Maven`** Plugin Panel (`onetext.maven`, `slot = "left"`): `pom.xml` discovery & lifecycle runner.
+//! 3. Left **`Maven`** Plugin Panel (`onetext.maven`, `slot = "left"`): VS Code-style recursive multi-module
+//!    Maven Explorer (`Lifecycle`, `Plugins`, `Dependencies`, `Profiles`, `Modules`, `-DskipTests`, `-o`).
 //! 4. Bottom **`Terminal`** Built-in Plugin (`onetext.terminal`, `slot = "bottom"`, `Ctrl+J`):
-//!    auto-detects Linux / Windows / macOS native terminal & shell, 1-click launches system terminal,
-//!    and provides an interactive quick-command bar.
+//!    real interactive cross-platform PTY Shell (`portable-pty` + `vt100`) with full ANSI/256/TrueColor
+//!    rendering, scrollback, cursor, plus 1-click launch of the external native OS terminal.
 
 use onetext_gpu::{QuadInstance, RenderLayer, Rgba, SceneBatch, TextShaper, TextStyle};
 use onetext_workspace::{
-    DockSlot, MAVEN_LIFECYCLE_GOALS, PanelDescriptor, SearchInputField, TAB_SPACES, Workspace,
-    active_outline_index, classify_file_icon, discover_maven_modules, extract_document_outline,
+    DockSlot, FileIconKind, MAVEN_LIFECYCLE_GOALS, MavenProjectNode, PanelDescriptor,
+    SearchInputField, TAB_SPACES, Workspace, active_outline_index, classify_file_icon,
+    extract_document_outline, vt100,
 };
 
 use crate::icons::{VectorIcon, draw_icon};
@@ -626,70 +628,200 @@ fn render_maven_left_panel(
     layer: &mut RenderLayer,
     out: &mut FrameUiOutput,
 ) {
-    let modules = discover_maven_modules(ws.file_tree.projects());
-    let row_h = (base_lh * 1.24).round().max(26.0);
-    let mut y = body_top + 8.0 - ws.left_panel_scroll_y_px;
     let x = panel_x + 8.0;
     let w = (panel_w - 17.0).max(80.0);
+    let row_h = (base_lh * 1.18).round().max(24.0);
+    let toolbar_h = 28.0;
 
-    if modules.is_empty() {
-        let fallback_dir = ws.active_working_dir();
-        let hint = fit_text_ellipsis(
+    // Compact VS Code-style Maven Toolbar: [刷新] [-DskipTests] [-o]
+    let tb_y = body_top + 6.0;
+    let mut tx = x;
+    tx = draw_maven_toggle_chip(
+        layer,
+        shaper,
+        theme,
+        ui_style,
+        tx,
+        tb_y,
+        22.0,
+        "刷新",
+        false,
+        hud.mouse_x,
+        hud.mouse_y,
+        UiAction::RefreshMavenExplorer,
+        &mut out.hit_regions,
+    ) + 5.0;
+    tx = draw_maven_toggle_chip(
+        layer,
+        shaper,
+        theme,
+        ui_style,
+        tx,
+        tb_y,
+        22.0,
+        "-DskipTests",
+        ws.maven.skip_tests,
+        hud.mouse_x,
+        hud.mouse_y,
+        UiAction::ToggleMavenSkipTests,
+        &mut out.hit_regions,
+    ) + 5.0;
+    if tx + 28.0 < x + w {
+        let _ = draw_maven_toggle_chip(
+            layer,
             shaper,
-            &format!("当前目录: {} (未检出 pom.xml)", short_dir(&fallback_dir)),
+            theme,
             ui_style,
-            w - 8.0,
+            tx,
+            tb_y,
+            22.0,
+            "-o",
+            ws.maven.offline,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::ToggleMavenOffline,
+            &mut out.hit_regions,
         );
+    }
+
+    let list_top = body_top + toolbar_h + 6.0;
+    layer.bg_quads.push(QuadInstance::solid(
+        panel_x,
+        list_top - 2.0,
+        panel_w - 1.0,
+        1.0,
+        theme.border_hairline,
+    ));
+
+    let mut y = list_top + 4.0 - ws.left_panel_scroll_y_px;
+    let small_style = TextStyle::sans((ui_style.font_size_px - 1.0).max(10.0), false, false);
+
+    if ws.maven.projects.is_empty() {
+        let card_h = 128.0;
+        let card_y = y + 8.0;
+        layer.bg_quads.push(QuadInstance::rounded(
+            x,
+            card_y,
+            w,
+            card_h,
+            8.0,
+            Rgba::from_hex(0x161B26, 1.0),
+            1.0,
+            theme.border_hairline,
+        ));
         shaper.shape_styled(
-            &hint,
-            ui_style,
-            x + 4.0,
-            y,
+            "未检测到 pom.xml",
+            ui_bold,
+            x + 12.0,
+            card_y + 10.0,
             base_lh,
             x,
-            x + w,
+            x + w - 8.0,
             TAB_SPACES,
-            theme.fg_muted,
+            theme.fg_primary,
             &mut layer.mono_glyphs,
             &mut layer.color_glyphs,
         );
-        y += base_lh + 8.0;
-
-        render_maven_goal_list(
-            &short_dir(&fallback_dir),
-            &fallback_dir,
-            true,
-            theme,
-            shaper,
-            ui_style,
-            ui_bold,
+        shaper.shape_styled(
+            "请打开包含 Maven 项目的目录",
+            small_style,
+            x + 12.0,
+            card_y + 12.0 + base_lh,
+            base_lh,
             x,
-            body_top,
-            &mut y,
-            max_y,
-            w,
-            row_h,
-            hud,
-            layer,
-            out,
+            x + w - 8.0,
+            TAB_SPACES,
+            theme.fg_secondary,
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
         );
+        let fallback_dir = ws.active_working_dir();
+        let open_btn = Rect::new(x + 10.0, card_y + 56.0, w - 20.0, 26.0);
+        let ohov = open_btn.contains(hud.mouse_x, hud.mouse_y);
+        layer.bg_quads.push(QuadInstance::rounded(
+            open_btn.x,
+            open_btn.y,
+            open_btn.w,
+            open_btn.h,
+            5.0,
+            if ohov {
+                Rgba::from_hex(0x285496, 1.0)
+            } else {
+                Rgba::from_hex(0x1F3E6E, 1.0)
+            },
+            1.0,
+            theme.accent_border,
+        ));
+        shaper.shape_styled(
+            "打开项目目录...",
+            ui_bold,
+            open_btn.x + 12.0,
+            open_btn.y,
+            open_btn.h,
+            open_btn.x,
+            open_btn.x + open_btn.w - 6.0,
+            TAB_SPACES,
+            theme.fg_primary,
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+        out.hit_regions.push((open_btn, UiAction::PickFolderNative));
+
+        let ver_btn = Rect::new(x + 10.0, card_y + 88.0, w - 20.0, 26.0);
+        let vhov = ver_btn.contains(hud.mouse_x, hud.mouse_y);
+        layer.bg_quads.push(QuadInstance::rounded(
+            ver_btn.x,
+            ver_btn.y,
+            ver_btn.w,
+            ver_btn.h,
+            5.0,
+            if vhov {
+                theme.bg_hover
+            } else {
+                theme.bg_elevated
+            },
+            1.0,
+            theme.border_hairline,
+        ));
+        shaper.shape_styled(
+            "检查 Maven 环境 (mvn -v)",
+            small_style,
+            ver_btn.x + 12.0,
+            ver_btn.y,
+            ver_btn.h,
+            ver_btn.x,
+            ver_btn.x + ver_btn.w - 6.0,
+            TAB_SPACES,
+            theme.fg_secondary,
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+        out.hit_regions.push((
+            ver_btn,
+            UiAction::RunMavenGoal {
+                pom_path: fallback_dir.join("pom.xml"),
+                dir: fallback_dir,
+                goal: "-v".into(),
+            },
+        ));
         return;
     }
 
-    for module in modules {
-        if y > max_y - 8.0 {
+    for proj in &ws.maven.projects {
+        if y > max_y {
             break;
         }
-        render_maven_goal_list(
-            &module.display_name,
-            &module.dir,
-            false,
+        render_maven_project_tree(
+            ws,
+            proj,
+            0,
             theme,
             shaper,
             ui_style,
             ui_bold,
+            small_style,
             x,
-            body_top,
+            list_top,
             &mut y,
             max_y,
             w,
@@ -703,16 +835,199 @@ fn render_maven_left_panel(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_maven_goal_list(
-    module_title: &str,
-    dir: &std::path::Path,
-    include_version_check: bool,
+fn draw_maven_toggle_chip(
+    layer: &mut RenderLayer,
+    shaper: &mut TextShaper,
+    theme: &Theme,
+    style: TextStyle,
+    x: f32,
+    y: f32,
+    h: f32,
+    label: &str,
+    active: bool,
+    mouse_x: f32,
+    mouse_y: f32,
+    action: UiAction,
+    hit_regions: &mut Vec<(Rect, UiAction)>,
+) -> f32 {
+    let chip_style = TextStyle::sans((style.font_size_px - 1.5).max(10.0), active, false);
+    let tw = shaper.x_offset_for_styled_byte(label, chip_style, label.len(), TAB_SPACES);
+    let w = (tw + 14.0).round();
+    let r = Rect::new(x, y, w, h);
+    let hov = r.contains(mouse_x, mouse_y);
+    layer.bg_quads.push(QuadInstance::rounded(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        4.0,
+        if active {
+            Rgba::from_hex(0x3B2314, 1.0)
+        } else if hov {
+            theme.bg_hover
+        } else {
+            theme.bg_elevated
+        },
+        1.0,
+        if active {
+            Rgba::from_hex(0xF97316, 0.85)
+        } else {
+            theme.border_hairline
+        },
+    ));
+    shaper.shape_styled(
+        label,
+        chip_style,
+        r.x + 7.0,
+        r.y,
+        r.h,
+        r.x,
+        r.x + r.w,
+        TAB_SPACES,
+        if active {
+            Rgba::from_hex(0xFDBA74, 1.0)
+        } else if hov {
+            theme.fg_primary
+        } else {
+            theme.fg_secondary
+        },
+        &mut layer.mono_glyphs,
+        &mut layer.color_glyphs,
+    );
+    hit_regions.push((r, action));
+    x + w
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_maven_tree_row(
+    layer: &mut RenderLayer,
+    shaper: &mut TextShaper,
+    theme: &Theme,
+    style: TextStyle,
+    x: f32,
+    y: f32,
+    w: f32,
+    row_h: f32,
+    indent: f32,
+    list_top: f32,
+    max_y: f32,
+    chevron: Option<bool>,
+    icon: VectorIcon,
+    icon_color: Rgba,
+    label: &str,
+    label_color: Rgba,
+    suffix: Option<&str>,
+    hud: &TelemetryHud,
+    action: Option<UiAction>,
+    out: &mut FrameUiOutput,
+) -> bool {
+    if y + row_h < list_top || y > max_y {
+        return false;
+    }
+    let rr = Rect::new(x, y, w, row_h);
+    let hov = hud.mouse_y >= list_top && rr.contains(hud.mouse_x, hud.mouse_y);
+    if hov && action.is_some() {
+        layer.bg_quads.push(QuadInstance::rounded(
+            rr.x,
+            rr.y,
+            rr.w,
+            rr.h,
+            4.0,
+            theme.bg_hover,
+            0.0,
+            Rgba::TRANSPARENT,
+        ));
+    }
+    let mut cx = x + indent;
+    if let Some(expanded) = chevron {
+        draw_icon(
+            layer,
+            if expanded {
+                VectorIcon::ChevronDown
+            } else {
+                VectorIcon::ChevronRight
+            },
+            cx,
+            (y + (row_h - 11.0) * 0.5).round(),
+            11.0,
+            theme.fg_muted,
+        );
+        cx += 13.0;
+    } else {
+        cx += 4.0;
+    }
+    draw_icon(
+        layer,
+        icon,
+        cx,
+        (y + (row_h - 13.0) * 0.5).round(),
+        13.0,
+        icon_color,
+    );
+    cx += 18.0;
+
+    let max_text_x = x + w - 8.0;
+    let avail = (max_text_x - cx).max(16.0);
+    let fitted = fit_text_ellipsis(shaper, label, style, avail);
+    let end_x = shaper.shape_styled(
+        &fitted,
+        style,
+        cx,
+        y,
+        row_h,
+        cx,
+        max_text_x,
+        TAB_SPACES,
+        if hov && action.is_some() {
+            theme.fg_primary
+        } else {
+            label_color
+        },
+        &mut layer.mono_glyphs,
+        &mut layer.color_glyphs,
+    );
+    if let Some(suf) = suffix
+        && max_text_x - end_x > 26.0
+    {
+        let suf_style = TextStyle::sans((style.font_size_px - 1.5).max(9.5), false, false);
+        let sf = fit_text_ellipsis(shaper, suf, suf_style, max_text_x - end_x - 6.0);
+        shaper.shape_styled(
+            &sf,
+            suf_style,
+            end_x + 6.0,
+            y,
+            row_h,
+            end_x + 4.0,
+            max_text_x,
+            TAB_SPACES,
+            theme.fg_muted,
+            &mut layer.mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+    }
+
+    if let Some(act) = action
+        && y + row_h > list_top
+    {
+        let hy = y.max(list_top);
+        let hh = (y + row_h - hy).max(0.0);
+        out.hit_regions.push((Rect::new(x, hy, w, hh), act));
+    }
+    hov
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_maven_project_tree(
+    ws: &Workspace,
+    proj: &MavenProjectNode,
+    depth: usize,
     theme: &Theme,
     shaper: &mut TextShaper,
     ui_style: TextStyle,
     ui_bold: TextStyle,
+    small_style: TextStyle,
     x: f32,
-    body_top: f32,
+    list_top: f32,
     y: &mut f32,
     max_y: f32,
     w: f32,
@@ -721,167 +1036,445 @@ fn render_maven_goal_list(
     layer: &mut RenderLayer,
     out: &mut FrameUiOutput,
 ) {
-    // Module Header
-    if *y + row_h >= body_top && *y <= max_y {
-        layer.bg_quads.push(QuadInstance::rounded(
+    let base_indent = 4.0 + (depth as f32) * 12.0;
+    let p_str = proj.pom_path.display().to_string();
+    let proj_key = format!("proj:{p_str}");
+    let proj_exp = ws.maven.is_expanded(&proj_key);
+
+    // Project root row + quick-open `pom.xml` button
+    let proj_y = *y;
+    let pkg_badge = format!("[{}]", proj.packaging);
+    let _ = draw_maven_tree_row(
+        layer,
+        shaper,
+        theme,
+        ui_bold,
+        x,
+        proj_y,
+        w - 22.0,
+        row_h,
+        base_indent,
+        list_top,
+        max_y,
+        Some(proj_exp),
+        VectorIcon::Maven,
+        Rgba::from_hex(0xF97316, 1.0),
+        &proj.artifact_id,
+        theme.fg_primary,
+        Some(&pkg_badge),
+        hud,
+        Some(UiAction::ToggleMavenNode(proj_key)),
+        out,
+    );
+    if proj_y + row_h >= list_top && proj_y <= max_y {
+        let pom_btn = Rect::new(x + w - 21.0, proj_y + 2.0, 20.0, row_h - 4.0);
+        draw_icon_button(
+            layer,
+            theme,
+            pom_btn,
+            VectorIcon::FileType(FileIconKind::Config),
+            false,
+            false,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::OpenMavenPom(proj.pom_path.clone()),
+            &mut out.hit_regions,
+        );
+    }
+    *y += row_h + 1.0;
+
+    if !proj_exp || *y > max_y {
+        return;
+    }
+
+    let sec_indent = base_indent + 12.0;
+    let leaf_indent = sec_indent + 14.0;
+
+    // 1. Lifecycle (9 phases)
+    let life_key = format!("life:{p_str}");
+    let life_exp = ws.maven.is_expanded(&life_key);
+    draw_maven_tree_row(
+        layer,
+        shaper,
+        theme,
+        ui_style,
+        x,
+        *y,
+        w,
+        row_h,
+        sec_indent,
+        list_top,
+        max_y,
+        Some(life_exp),
+        VectorIcon::FolderClosed,
+        Rgba::from_hex(0xFBBF24, 0.9),
+        "Lifecycle",
+        theme.fg_primary,
+        None,
+        hud,
+        Some(UiAction::ToggleMavenNode(life_key)),
+        out,
+    );
+    *y += row_h + 1.0;
+    if life_exp {
+        for goal in MAVEN_LIFECYCLE_GOALS {
+            if *y > max_y {
+                return;
+            }
+            draw_maven_tree_row(
+                layer,
+                shaper,
+                theme,
+                ui_style,
+                x,
+                *y,
+                w,
+                row_h,
+                leaf_indent,
+                list_top,
+                max_y,
+                None,
+                VectorIcon::ChevronRight,
+                Rgba::from_hex(0xF97316, 0.85),
+                goal,
+                theme.fg_secondary,
+                None,
+                hud,
+                Some(UiAction::RunMavenGoal {
+                    pom_path: proj.pom_path.clone(),
+                    dir: proj.dir.clone(),
+                    goal: goal.to_string(),
+                }),
+                out,
+            );
+            *y += row_h + 1.0;
+        }
+    }
+
+    // 2. Plugins
+    let plugs_key = format!("plugs:{p_str}");
+    let plugs_exp = ws.maven.is_expanded(&plugs_key);
+    let plugs_title = format!("Plugins ({})", proj.plugins.len());
+    draw_maven_tree_row(
+        layer,
+        shaper,
+        theme,
+        ui_style,
+        x,
+        *y,
+        w,
+        row_h,
+        sec_indent,
+        list_top,
+        max_y,
+        Some(plugs_exp),
+        VectorIcon::Layers,
+        Rgba::from_hex(0x38BDF8, 0.9),
+        &plugs_title,
+        theme.fg_primary,
+        None,
+        hud,
+        Some(UiAction::ToggleMavenNode(plugs_key)),
+        out,
+    );
+    *y += row_h + 1.0;
+    if plugs_exp {
+        for plugin in &proj.plugins {
+            if *y > max_y {
+                return;
+            }
+            let pk = format!("plug:{p_str}:{}", plugin.artifact_id);
+            let p_exp = ws.maven.is_expanded(&pk);
+            draw_maven_tree_row(
+                layer,
+                shaper,
+                theme,
+                small_style,
+                x,
+                *y,
+                w,
+                row_h,
+                leaf_indent,
+                list_top,
+                max_y,
+                Some(p_exp),
+                VectorIcon::Terminal,
+                Rgba::from_hex(0x34D399, 0.85),
+                &plugin.prefix,
+                theme.fg_secondary,
+                Some(&plugin.artifact_id),
+                hud,
+                Some(UiAction::ToggleMavenNode(pk)),
+                out,
+            );
+            *y += row_h + 1.0;
+            if p_exp {
+                for goal in &plugin.goals {
+                    if *y > max_y {
+                        return;
+                    }
+                    draw_maven_tree_row(
+                        layer,
+                        shaper,
+                        theme,
+                        small_style,
+                        x,
+                        *y,
+                        w,
+                        row_h,
+                        leaf_indent + 14.0,
+                        list_top,
+                        max_y,
+                        None,
+                        VectorIcon::ChevronRight,
+                        Rgba::from_hex(0x34D399, 0.9),
+                        goal,
+                        theme.fg_secondary,
+                        None,
+                        hud,
+                        Some(UiAction::RunMavenGoal {
+                            pom_path: proj.pom_path.clone(),
+                            dir: proj.dir.clone(),
+                            goal: goal.clone(),
+                        }),
+                        out,
+                    );
+                    *y += row_h + 1.0;
+                }
+            }
+        }
+    }
+
+    // 3. Dependencies
+    let deps_key = format!("deps:{p_str}");
+    let deps_exp = ws.maven.is_expanded(&deps_key);
+    let deps_title = format!("Dependencies ({})", proj.dependencies.len());
+    draw_maven_tree_row(
+        layer,
+        shaper,
+        theme,
+        ui_style,
+        x,
+        *y,
+        w,
+        row_h,
+        sec_indent,
+        list_top,
+        max_y,
+        Some(deps_exp),
+        VectorIcon::FolderOpen,
+        Rgba::from_hex(0xA78BFA, 0.9),
+        &deps_title,
+        theme.fg_primary,
+        None,
+        hud,
+        Some(UiAction::ToggleMavenNode(deps_key)),
+        out,
+    );
+    *y += row_h + 1.0;
+    if deps_exp {
+        draw_maven_tree_row(
+            layer,
+            shaper,
+            theme,
+            small_style,
             x,
             *y,
             w,
             row_h,
-            5.0,
-            Rgba::from_hex(0x161D2A, 1.0),
-            0.0,
-            Rgba::TRANSPARENT,
-        ));
-        draw_icon(
-            layer,
-            VectorIcon::Maven,
-            x + 8.0,
-            (*y + (row_h - 14.0) * 0.5).round(),
-            14.0,
-            Rgba::from_hex(0xF97316, 1.0),
+            leaf_indent,
+            list_top,
+            max_y,
+            None,
+            VectorIcon::Terminal,
+            theme.accent,
+            "查看依赖树 (dependency:tree)",
+            theme.accent,
+            None,
+            hud,
+            Some(UiAction::RunMavenGoal {
+                pom_path: proj.pom_path.clone(),
+                dir: proj.dir.clone(),
+                goal: "dependency:tree".into(),
+            }),
+            out,
         );
-        let hdr_txt = fit_text_ellipsis(
-            shaper,
-            &format!("{module_title} · Lifecycle"),
-            ui_bold,
-            (w - 32.0).max(24.0),
-        );
-        shaper.shape_styled(
-            &hdr_txt,
-            ui_bold,
-            x + 27.0,
-            *y,
-            row_h,
-            x + 24.0,
-            x + w - 6.0,
-            TAB_SPACES,
-            theme.fg_primary,
-            &mut layer.mono_glyphs,
-            &mut layer.color_glyphs,
-        );
-    }
-    *y += row_h + 3.0;
-
-    if include_version_check {
-        if *y + row_h >= body_top && *y <= max_y {
-            let vr = Rect::new(x + 6.0, *y, w - 6.0, row_h);
-            let vhov = hud.mouse_y >= body_top && vr.contains(hud.mouse_x, hud.mouse_y);
-            if vhov {
-                layer.bg_quads.push(QuadInstance::rounded(
-                    vr.x,
-                    vr.y,
-                    vr.w,
-                    vr.h,
-                    5.0,
-                    theme.bg_hover,
-                    0.0,
-                    Rgba::TRANSPARENT,
-                ));
+        *y += row_h + 1.0;
+        for dep in &proj.dependencies {
+            if *y > max_y {
+                return;
             }
-            draw_icon(
+            let dep_label = if dep.version.is_empty() {
+                dep.artifact_id.clone()
+            } else {
+                format!("{}:{}", dep.artifact_id, dep.version)
+            };
+            let scope_opt = (!dep.scope.is_empty()).then_some(dep.scope.as_str());
+            draw_maven_tree_row(
                 layer,
-                VectorIcon::Terminal,
-                vr.x + 8.0,
-                (vr.y + (row_h - 13.0) * 0.5).round(),
-                13.0,
-                theme.success,
-            );
-            shaper.shape_styled(
-                "mvn -v (检查 Maven 环境)",
-                ui_style,
-                vr.x + 26.0,
-                vr.y,
+                shaper,
+                theme,
+                small_style,
+                x,
+                *y,
+                w,
                 row_h,
-                vr.x + 24.0,
-                vr.x + vr.w - 6.0,
-                TAB_SPACES,
-                if vhov {
-                    theme.fg_primary
-                } else {
-                    theme.fg_secondary
-                },
-                &mut layer.mono_glyphs,
-                &mut layer.color_glyphs,
+                leaf_indent,
+                list_top,
+                max_y,
+                None,
+                VectorIcon::Layers,
+                theme.fg_muted,
+                &dep_label,
+                theme.fg_secondary,
+                scope_opt,
+                hud,
+                None,
+                out,
             );
-            if vr.y + vr.h > body_top {
-                let hy = vr.y.max(body_top);
-                let hh = (vr.y + vr.h - hy).max(0.0);
-                out.hit_regions.push((
-                    Rect::new(vr.x, hy, vr.w, hh),
-                    UiAction::RunMavenGoal {
-                        dir: dir.to_path_buf(),
-                        goal: "-v".into(),
-                    },
-                ));
-            }
+            *y += row_h + 1.0;
         }
-        *y += row_h + 1.0;
     }
 
-    for goal in MAVEN_LIFECYCLE_GOALS {
-        if *y > max_y - 4.0 {
-            break;
-        }
-        if *y + row_h < body_top {
-            *y += row_h + 1.0;
-            continue;
-        }
-        let gr = Rect::new(x + 6.0, *y, w - 6.0, row_h);
-        let ghov = hud.mouse_y >= body_top && gr.contains(hud.mouse_x, hud.mouse_y);
-        if ghov {
-            layer.bg_quads.push(QuadInstance::rounded(
-                gr.x,
-                gr.y,
-                gr.w,
-                gr.h,
-                5.0,
-                theme.bg_hover,
-                0.0,
-                Rgba::TRANSPARENT,
-            ));
-        }
-        draw_icon(
+    // 4. Profiles (toggleable `-P<id>` flags)
+    if !proj.profiles.is_empty() {
+        let prof_key = format!("prof:{p_str}");
+        let prof_exp = ws.maven.is_expanded(&prof_key);
+        let prof_title = format!("Profiles ({})", proj.profiles.len());
+        draw_maven_tree_row(
             layer,
-            VectorIcon::ChevronRight,
-            gr.x + 8.0,
-            (gr.y + (row_h - 11.0) * 0.5).round(),
-            11.0,
-            if ghov {
-                Rgba::from_hex(0xF97316, 1.0)
-            } else {
-                theme.fg_muted
-            },
-        );
-        shaper.shape_styled(
-            goal,
-            if ghov { ui_bold } else { ui_style },
-            gr.x + 24.0,
-            gr.y,
+            shaper,
+            theme,
+            ui_style,
+            x,
+            *y,
+            w,
             row_h,
-            gr.x + 22.0,
-            gr.x + gr.w - 6.0,
-            TAB_SPACES,
-            if ghov {
-                theme.fg_primary
-            } else {
-                theme.fg_secondary
-            },
-            &mut layer.mono_glyphs,
-            &mut layer.color_glyphs,
+            sec_indent,
+            list_top,
+            max_y,
+            Some(prof_exp),
+            VectorIcon::Sliders,
+            Rgba::from_hex(0x34D399, 0.9),
+            &prof_title,
+            theme.fg_primary,
+            None,
+            hud,
+            Some(UiAction::ToggleMavenNode(prof_key)),
+            out,
         );
-        if gr.y + gr.h > body_top {
-            let hy = gr.y.max(body_top);
-            let hh = (gr.y + gr.h - hy).max(0.0);
-            out.hit_regions.push((
-                Rect::new(gr.x, hy, gr.w, hh),
-                UiAction::RunMavenGoal {
-                    dir: dir.to_path_buf(),
-                    goal: goal.to_string(),
-                },
-            ));
-        }
         *y += row_h + 1.0;
+        if prof_exp {
+            for prof in &proj.profiles {
+                if *y > max_y {
+                    return;
+                }
+                let active = ws.maven.active_profiles.contains(prof);
+                let py = *y;
+                if py + row_h >= list_top && py <= max_y {
+                    let cb_x = x + leaf_indent + 2.0;
+                    let cb_y = (py + (row_h - 12.0) * 0.5).round();
+                    layer.fg_quads.push(QuadInstance::rounded(
+                        cb_x,
+                        cb_y,
+                        12.0,
+                        12.0,
+                        3.0,
+                        if active {
+                            Rgba::from_hex(0xF97316, 1.0)
+                        } else {
+                            theme.bg_input
+                        },
+                        1.0,
+                        if active {
+                            Rgba::from_hex(0xFB923C, 1.0)
+                        } else {
+                            theme.border_hairline
+                        },
+                    ));
+                    shaper.shape_styled(
+                        prof,
+                        if active { ui_bold } else { small_style },
+                        cb_x + 18.0,
+                        py,
+                        row_h,
+                        cb_x + 16.0,
+                        x + w - 8.0,
+                        TAB_SPACES,
+                        if active {
+                            theme.fg_primary
+                        } else {
+                            theme.fg_secondary
+                        },
+                        &mut layer.mono_glyphs,
+                        &mut layer.color_glyphs,
+                    );
+                    let hy = py.max(list_top);
+                    let hh = (py + row_h - hy).max(0.0);
+                    out.hit_regions.push((
+                        Rect::new(x, hy, w, hh),
+                        UiAction::ToggleMavenProfile(prof.clone()),
+                    ));
+                }
+                *y += row_h + 1.0;
+            }
+        }
+    }
+
+    // 5. Child Modules
+    if !proj.modules.is_empty() {
+        let mods_key = format!("mods:{p_str}");
+        let mods_exp = ws.maven.is_expanded(&mods_key);
+        let mods_title = format!("Modules ({})", proj.modules.len());
+        draw_maven_tree_row(
+            layer,
+            shaper,
+            theme,
+            ui_style,
+            x,
+            *y,
+            w,
+            row_h,
+            sec_indent,
+            list_top,
+            max_y,
+            Some(mods_exp),
+            VectorIcon::ProjectFolder,
+            Rgba::from_hex(0xF97316, 0.9),
+            &mods_title,
+            theme.fg_primary,
+            None,
+            hud,
+            Some(UiAction::ToggleMavenNode(mods_key)),
+            out,
+        );
+        *y += row_h + 1.0;
+        if mods_exp {
+            for child in &proj.modules {
+                if *y > max_y {
+                    return;
+                }
+                render_maven_project_tree(
+                    ws,
+                    child,
+                    depth + 1,
+                    theme,
+                    shaper,
+                    ui_style,
+                    ui_bold,
+                    small_style,
+                    x,
+                    list_top,
+                    y,
+                    max_y,
+                    w,
+                    row_h,
+                    hud,
+                    layer,
+                    out,
+                );
+            }
+        }
     }
 }
 
@@ -1341,7 +1934,23 @@ pub fn render_bottom_dock(
             right_ctrl_x,
             btn_y,
             btn_h,
-            "清空",
+            "外部终端",
+            false,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::OpenNativeTerminal(None),
+            &mut out.hit_regions,
+        ) - 6.0;
+
+        right_ctrl_x = draw_pill_button(
+            layer,
+            shaper,
+            theme,
+            ui_style,
+            right_ctrl_x,
+            btn_y,
+            btn_h,
+            "清屏",
             false,
             hud.mouse_x,
             hud.mouse_y,
@@ -1357,11 +1966,11 @@ pub fn render_bottom_dock(
             right_ctrl_x,
             btn_y,
             btn_h,
-            "打开本地系统终端",
-            true,
+            "重启",
+            false,
             hud.mouse_x,
             hud.mouse_y,
-            UiAction::OpenNativeTerminal(None),
+            UiAction::RestartTerminalShell,
             &mut out.hit_regions,
         ) - 10.0;
     }
@@ -1420,14 +2029,19 @@ pub fn render_bottom_dock(
     }
 
     if ws.docks.active_bottom_panel == "onetext.terminal" {
-        // Show detected OS & Terminal right next to the `Terminal` tab!
         if right_ctrl_x - tx > 90.0 {
             let env = &ws.terminal.env;
+            let status_dot = if ws.terminal.is_alive() {
+                "●"
+            } else {
+                "○"
+            };
             let badge = fit_text_ellipsis(
                 shaper,
                 &format!(
-                    "{} · 本地终端: {} · Shell: {}",
-                    env.os_label, env.native_terminal_label, env.shell_label
+                    "{status_dot} {} · {}",
+                    env.shell_label,
+                    short_dir(&ws.terminal.current_cwd)
                 ),
                 ui_style,
                 right_ctrl_x - tx - 8.0,
@@ -1441,7 +2055,11 @@ pub fn render_bottom_dock(
                 tx,
                 right_ctrl_x,
                 TAB_SPACES,
-                theme.fg_muted,
+                if ws.terminal.is_alive() {
+                    theme.success
+                } else {
+                    theme.fg_muted
+                },
                 &mut layer.mono_glyphs,
                 &mut layer.color_glyphs,
             );
@@ -1483,6 +2101,57 @@ pub fn render_bottom_dock(
     }
 }
 
+fn vt100_color_to_rgba(color: vt100::Color, default_rgba: Rgba, bold_bright: bool) -> Rgba {
+    const ANSI_16: [u32; 16] = [
+        0x1E2430, // 0 black
+        0xF87171, // 1 red
+        0x34D399, // 2 green
+        0xFBBF24, // 3 yellow
+        0x60A5FA, // 4 blue
+        0xC084FC, // 5 magenta
+        0x22D3EE, // 6 cyan
+        0xCBD5E1, // 7 white
+        0x64748B, // 8 bright black
+        0xFCA5A5, // 9 bright red
+        0x6EE7B7, // 10 bright green
+        0xFDE68A, // 11 bright yellow
+        0x93C5FD, // 12 bright blue
+        0xD8B4FE, // 13 bright magenta
+        0x67E8F9, // 14 bright cyan
+        0xF8FAFC, // 15 bright white
+    ];
+    match color {
+        vt100::Color::Default => default_rgba,
+        vt100::Color::Idx(idx) => {
+            let i = if bold_bright && idx < 8 {
+                (idx + 8) as usize
+            } else {
+                idx as usize
+            };
+            if i < 16 {
+                Rgba::from_hex(ANSI_16[i], 1.0)
+            } else if i < 232 {
+                let c = i - 16;
+                let r = c / 36;
+                let g = (c % 36) / 6;
+                let b = c % 6;
+                let level = |v: usize| -> u8 {
+                    if v == 0 {
+                        0
+                    } else {
+                        (55 + v * 40) as u8
+                    }
+                };
+                Rgba::from_srgb8(level(r), level(g), level(b), 1.0)
+            } else {
+                let v = (8 + (i - 232) * 10) as u8;
+                Rgba::from_srgb8(v, v, v, 1.0)
+            }
+        }
+        vt100::Color::Rgb(r, g, b) => Rgba::from_srgb8(r, g, b, 1.0),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_terminal_body(
     ws: &Workspace,
@@ -1496,166 +2165,251 @@ fn render_terminal_body(
     layer: &mut RenderLayer,
     out: &mut FrameUiOutput,
 ) {
-    let mono_style = TextStyle::mono((base_lh * 0.62).clamp(11.5, 16.0));
-    let input_bar_h = (base_lh + 10.0).round().max(28.0);
-    let log_h = (area.h - input_bar_h - 8.0).max(18.0);
-    let line_h = (base_lh * 0.96).round().max(17.0);
-    let max_lines = (log_h / line_h).floor().max(1.0) as usize;
+    let default_bg = Rgba::from_hex(0x0E121A, 1.0);
+    let default_fg = theme.fg_primary;
+    let mono_px = (base_lh * 0.62).clamp(11.5, 16.0);
+    let base_mono = TextStyle::mono(mono_px);
+    let tm = shaper.style_metrics(base_mono);
+    let line_h = tm.line_height_px.max(15.0);
+    let cell_w = tm.cell_width_px.max(6.0);
+    let pad_x = 10.0;
+    let pad_y = 5.0;
 
-    let lines = &ws.terminal.output_lines;
-    let clamped_off = ws
-        .terminal
-        .scroll_offset_lines
-        .min(lines.len().saturating_sub(1));
-    let end_idx = lines.len().saturating_sub(clamped_off);
-    let start_idx = end_idx.saturating_sub(max_lines);
-    for (i, line) in lines[start_idx..end_idx].iter().enumerate() {
-        let ly = area.y + 4.0 + (i as f32) * line_h;
-        let is_prompt = line.starts_with("$ ") || line.contains(" $ ");
-        let is_meta = line.starts_with("[Terminal]");
-        shaper.shape_styled(
-            line,
-            mono_style,
-            area.x + 12.0,
-            ly,
-            line_h,
-            area.x + 8.0,
-            area.x + area.w - 12.0,
-            TAB_SPACES,
-            if is_meta {
-                theme.success
-            } else if is_prompt {
-                theme.accent
-            } else {
-                theme.fg_primary
-            },
-            &mut layer.mono_glyphs,
-            &mut layer.color_glyphs,
-        );
-    }
-
-    // Bottom interactive command input box
-    let input_y = area.y + area.h - input_bar_h - 3.0;
-    let mut btn_rx = area.x + area.w - 10.0;
-    btn_rx = draw_pill_button(
-        layer,
-        shaper,
-        theme,
-        ui_bold,
-        btn_rx,
-        input_y + 2.0,
-        input_bar_h - 4.0,
-        "执行",
-        !ws.terminal.input_line.trim().is_empty(),
-        hud.mouse_x,
-        hud.mouse_y,
-        UiAction::SubmitTerminalCommand,
-        &mut out.hit_regions,
-    ) - 6.0;
-
-    if ws.terminal.running {
-        let stop_lbl = "停止";
-        let stw = shaper.x_offset_for_styled_byte(stop_lbl, ui_bold, stop_lbl.len(), TAB_SPACES);
-        let sw = (stw + 18.0).round();
-        let stop_r = Rect::new(btn_rx - sw, input_y + 2.0, sw, input_bar_h - 4.0);
-        let shov = stop_r.contains(hud.mouse_x, hud.mouse_y);
-        layer.bg_quads.push(QuadInstance::rounded(
-            stop_r.x,
-            stop_r.y,
-            stop_r.w,
-            stop_r.h,
-            5.0,
-            if shov {
-                Rgba::from_hex(0x5C1D24, 1.0)
-            } else {
-                theme.danger_bg
-            },
-            1.0,
-            theme.danger,
-        ));
-        shaper.shape_styled(
-            stop_lbl,
-            ui_bold,
-            stop_r.x + 9.0,
-            stop_r.y,
-            stop_r.h,
-            stop_r.x,
-            stop_r.x + stop_r.w,
-            TAB_SPACES,
-            theme.danger,
-            &mut layer.fg_mono_glyphs,
-            &mut layer.color_glyphs,
-        );
-        out.hit_regions
-            .push((stop_r, UiAction::StopTerminalCommand));
-        btn_rx = stop_r.x - 8.0;
-    } else {
-        btn_rx -= 2.0;
-    }
-
-    let box_r = Rect::new(
-        area.x + 10.0,
-        input_y + 1.0,
-        (btn_rx - area.x - 10.0).max(80.0),
-        input_bar_h - 2.0,
-    );
-    let focused = ws.terminal.input_focused;
-    layer.bg_quads.push(QuadInstance::rounded(
-        box_r.x,
-        box_r.y,
-        box_r.w,
-        box_r.h,
-        5.0,
-        theme.bg_input,
-        1.0,
-        if focused {
-            theme.accent_border
-        } else {
-            theme.border_hairline
-        },
-    ));
-
-    let cwd = ws.active_working_dir();
-    let prompt_str = if focused || !ws.terminal.input_line.is_empty() {
-        format!("{} $ {}", short_dir(&cwd), ws.terminal.input_line)
-    } else {
-        format!(
-            "{} $ 点击此处输入命令并按 Enter 执行，或点击右上角「打开本地系统终端」",
-            short_dir(&cwd)
-        )
-    };
-    let pen_x = shaper.shape_styled(
-        &prompt_str,
-        if focused || !ws.terminal.input_line.is_empty() {
-            mono_style
-        } else {
-            ui_style
-        },
-        box_r.x + 10.0,
-        box_r.y,
-        box_r.h,
-        box_r.x + 6.0,
-        box_r.x + box_r.w - 8.0,
-        TAB_SPACES,
-        if focused || !ws.terminal.input_line.is_empty() {
-            theme.fg_primary
-        } else {
-            theme.fg_muted
-        },
-        &mut layer.mono_glyphs,
-        &mut layer.color_glyphs,
-    );
-    if focused && hud.cursor_visible && pen_x <= box_r.x + box_r.w - 6.0 {
-        let ch = (box_r.h - 8.0).max(12.0);
+    // Subtle focus accent bar along the left edge when PTY receives keyboard input
+    if ws.terminal.input_focused {
         layer.fg_quads.push(QuadInstance::solid(
-            pen_x.round(),
-            (box_r.y + (box_r.h - ch) * 0.5).round(),
+            area.x,
+            area.y,
             2.0,
-            ch,
+            area.h,
             theme.accent,
         ));
     }
-    out.hit_regions.push((box_r, UiAction::FocusTerminalInput));
+
+    let rendered = ws.terminal.with_screen(|screen| {
+        let (rows_nz, cols_nz) = screen.size();
+        let rows = rows_nz.get();
+        let cols = cols_nz.get();
+        let max_rows = ((area.h - pad_y * 2.0) / line_h).floor().max(1.0) as u16;
+        let vis_rows = rows.min(max_rows);
+        let mut run_text = String::with_capacity(cols as usize);
+
+        for r in 0..vis_rows {
+            let ry = area.y + pad_y + (r as f32) * line_h;
+            let mut c = 0u16;
+            while c < cols {
+                let Some(cell) = screen.cell(r, c) else {
+                    c += 1;
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    c += 1;
+                    continue;
+                }
+                let inv = cell.inverse();
+                let bold = cell.bold();
+                let dim = cell.dim();
+                let italic = cell.italic();
+                let underline = cell.underline();
+                let raw_fg = vt100_color_to_rgba(cell.fgcolor(), default_fg, bold);
+                let raw_bg = vt100_color_to_rgba(cell.bgcolor(), default_bg, false);
+                let (mut fg, bg) = if inv { (raw_bg, raw_fg) } else { (raw_fg, raw_bg) };
+                if dim {
+                    fg.0[3] *= 0.6;
+                }
+                let has_custom_bg = inv || !matches!(cell.bgcolor(), vt100::Color::Default);
+                let start_c = c;
+                run_text.clear();
+
+                // Batch contiguous cells sharing identical visual attributes into one draw run
+                loop {
+                    let Some(cur) = screen.cell(r, c) else {
+                        c += 1;
+                        break;
+                    };
+                    if cur.is_wide_continuation() {
+                        c += 1;
+                        continue;
+                    }
+                    let same_attr = cur.inverse() == inv
+                        && cur.bold() == bold
+                        && cur.dim() == dim
+                        && cur.italic() == italic
+                        && cur.underline() == underline
+                        && cur.fgcolor() == cell.fgcolor()
+                        && cur.bgcolor() == cell.bgcolor();
+                    if !same_attr {
+                        break;
+                    }
+                    let ch_str = cur.contents();
+                    if ch_str.is_empty() {
+                        run_text.push(' ');
+                    } else {
+                        run_text.push_str(ch_str);
+                    }
+                    c += if cur.is_wide() { 2 } else { 1 };
+                    if c >= cols {
+                        break;
+                    }
+                }
+
+                let span_cells = c.saturating_sub(start_c) as f32;
+                let rx = area.x + pad_x + (start_c as f32) * cell_w;
+                let rw = span_cells * cell_w;
+
+                if has_custom_bg && rw > 0.0 {
+                    layer.bg_quads.push(QuadInstance::solid(rx, ry, rw, line_h, bg));
+                }
+                if !run_text.chars().all(|ch| ch == ' ') {
+                    let st = TextStyle {
+                        family: onetext_gpu::FontFamily::Mono,
+                        font_size_px: mono_px,
+                        bold,
+                        italic,
+                    };
+                    shaper.shape_styled(
+                        &run_text,
+                        st,
+                        rx,
+                        ry,
+                        line_h,
+                        area.x,
+                        area.x + area.w - 4.0,
+                        TAB_SPACES,
+                        fg,
+                        &mut layer.mono_glyphs,
+                        &mut layer.color_glyphs,
+                    );
+                }
+                if underline && rw > 0.0 {
+                    layer.fg_quads.push(QuadInstance::solid(
+                        rx,
+                        ry + line_h - 2.0,
+                        rw,
+                        1.0,
+                        fg,
+                    ));
+                }
+            }
+        }
+
+        // Terminal cursor
+        if !screen.hide_cursor() && ws.terminal.scroll_offset_lines == 0 && ws.terminal.is_alive() {
+            let (cur_r, cur_c) = screen.cursor_position();
+            if cur_r < vis_rows && cur_c < cols {
+                let cx = area.x + pad_x + (cur_c as f32) * cell_w;
+                let cy = area.y + pad_y + (cur_r as f32) * line_h;
+                if ws.terminal.input_focused {
+                    if hud.cursor_visible {
+                        layer.fg_quads.push(QuadInstance::solid(
+                            cx,
+                            cy + 1.0,
+                            cell_w.max(2.0),
+                            (line_h - 2.0).max(8.0),
+                            Rgba::from_hex(0x60A5FA, 0.55),
+                        ));
+                    }
+                } else {
+                    layer.fg_quads.push(QuadInstance::rounded(
+                        cx,
+                        cy + 1.0,
+                        cell_w.max(4.0),
+                        (line_h - 2.0).max(8.0),
+                        1.0,
+                        Rgba::TRANSPARENT,
+                        1.0,
+                        Rgba::from_hex(0x60A5FA, 0.65),
+                    ));
+                }
+            }
+        }
+    });
+
+    // Click anywhere inside the terminal body to focus the live PTY shell
+    out.hit_regions.push((area, UiAction::FocusTerminalInput));
+
+    // Scrollback indicator pill when viewing history
+    if ws.terminal.scroll_offset_lines > 0 {
+        let lbl = format!("↑ {} 行", ws.terminal.scroll_offset_lines);
+        let tw = shaper.x_offset_for_styled_byte(&lbl, ui_style, lbl.len(), TAB_SPACES);
+        let pw = (tw + 16.0).round();
+        let px = area.x + area.w - pw - 12.0;
+        let py = area.y + 8.0;
+        layer.fg_quads.push(QuadInstance::rounded(
+            px,
+            py,
+            pw,
+            20.0,
+            10.0,
+            Rgba::from_hex(0x1E293B, 0.92),
+            1.0,
+            theme.accent_border,
+        ));
+        shaper.shape_styled(
+            &lbl,
+            ui_style,
+            px + 8.0,
+            py,
+            20.0,
+            px,
+            px + pw,
+            TAB_SPACES,
+            theme.accent,
+            &mut layer.fg_mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+    }
+
+    // Banner when shell failed to spawn or exited
+    if rendered.is_none() || !ws.terminal.is_alive() {
+        let msg = ws
+            .terminal
+            .last_error
+            .as_deref()
+            .unwrap_or("Shell 会话已退出");
+        let bw = 340.0f32.min((area.w - 24.0).max(160.0));
+        let bx = area.x + (area.w - bw) * 0.5;
+        let by = area.y + (area.h - 62.0) * 0.5;
+        layer.fg_quads.push(QuadInstance::rounded(
+            bx,
+            by,
+            bw,
+            62.0,
+            8.0,
+            Rgba::from_hex(0x161B26, 0.96),
+            1.0,
+            theme.border_hairline,
+        ));
+        let fitted = fit_text_ellipsis(shaper, msg, ui_style, bw - 20.0);
+        shaper.shape_styled(
+            &fitted,
+            ui_style,
+            bx + 12.0,
+            by + 8.0,
+            20.0,
+            bx,
+            bx + bw - 8.0,
+            TAB_SPACES,
+            theme.fg_secondary,
+            &mut layer.fg_mono_glyphs,
+            &mut layer.color_glyphs,
+        );
+        let _ = draw_pill_button(
+            layer,
+            shaper,
+            theme,
+            ui_bold,
+            bx + bw - 12.0,
+            by + 33.0,
+            22.0,
+            "重启 Shell",
+            true,
+            hud.mouse_x,
+            hud.mouse_y,
+            UiAction::RestartTerminalShell,
+            &mut out.hit_regions,
+        );
+    }
 }
 
 /// Renders the Right Auxiliary Dock whenever an installed plugin declares `slot = "right"`.

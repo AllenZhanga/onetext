@@ -288,9 +288,12 @@ impl OneTextApp {
                 return;
             }
 
-            if ws.terminal.input_focused && ws.docks.bottom_visible {
+            if ws.terminal.input_focused
+                && ws.docks.bottom_visible
+                && ws.docks.active_bottom_panel == "onetext.terminal"
+            {
                 if let Ime::Commit(text) = ime {
-                    ws.terminal.input_line.push_str(&text);
+                    ws.terminal.write_input(text.as_bytes());
                     self.note_user_activity();
                 }
                 return;
@@ -470,43 +473,162 @@ impl OneTextApp {
             }
         }
 
-        // Route input to Bottom `Terminal` command bar when focused (unless Ctrl/Alt shortcut)
-        if !primary_mod
-            && !alt
-            && let Some(ref mut ws) = self.workspace
+        // Route interactive PTY keyboard input directly to the bottom Terminal shell when focused.
+        if let Some(ref mut ws) = self.workspace
             && ws.terminal.input_focused
             && ws.docks.bottom_visible
+            && ws.docks.active_bottom_panel == "onetext.terminal"
         {
-            match event.logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    ws.terminal.input_focused = false;
-                    self.note_user_activity();
-                    return;
-                }
-                Key::Named(NamedKey::Enter) => {
-                    let cmd = std::mem::take(&mut ws.terminal.input_line);
-                    if !cmd.trim().is_empty() {
-                        ws.run_terminal_command(&cmd, None);
+            let is_ctrl_j = primary_mod
+                && !alt
+                && !shift
+                && matches!(event.logical_key, Key::Character(ref s) if s.eq_ignore_ascii_case("j"));
+            let is_cmd_q = self.modifiers.super_key()
+                && !alt
+                && !shift
+                && matches!(event.logical_key, Key::Character(ref s) if s.eq_ignore_ascii_case("q"));
+            if !is_ctrl_j && !is_cmd_q {
+                let is_paste = (self.modifiers.super_key()
+                    && !alt
+                    && !shift
+                    && matches!(event.logical_key, Key::Character(ref s) if s.eq_ignore_ascii_case("v")))
+                    || (self.modifiers.control_key()
+                        && shift
+                        && !alt
+                        && matches!(event.logical_key, Key::Character(ref s) if s.eq_ignore_ascii_case("v")));
+                let is_copy = (self.modifiers.super_key()
+                    && !alt
+                    && !shift
+                    && matches!(event.logical_key, Key::Character(ref s) if s.eq_ignore_ascii_case("c")))
+                    || (self.modifiers.control_key()
+                        && shift
+                        && !alt
+                        && matches!(event.logical_key, Key::Character(ref s) if s.eq_ignore_ascii_case("c")));
+                let is_clear = self.modifiers.super_key()
+                    && !alt
+                    && !shift
+                    && matches!(event.logical_key, Key::Character(ref s) if s.eq_ignore_ascii_case("k"));
+
+                if is_paste {
+                    let (txt, _) = ws.clipboard.get_text();
+                    if !txt.is_empty() {
+                        let payload = if ws.terminal.bracketed_paste() {
+                            format!("\x1b[200~{txt}\x1b[201~")
+                        } else {
+                            txt
+                        };
+                        ws.terminal.write_input(payload.as_bytes());
                     }
                     self.note_user_activity();
                     return;
                 }
-                Key::Named(NamedKey::Backspace) => {
-                    ws.terminal.input_line.pop();
+                if is_copy {
+                    let text = ws.terminal.visible_text();
+                    ws.clipboard.set_text(text, false);
+                    ws.status_notice = Some("已复制终端当前屏幕内容".into());
                     self.note_user_activity();
                     return;
                 }
-                _ => {
+                if is_clear {
+                    ws.terminal.clear_output();
+                    self.note_user_activity();
+                    return;
+                }
+
+                // Pure Ctrl+<letter> (no Cmd/Alt/Shift) -> ASCII control code (`0x01..=0x1A`)
+                if self.modifiers.control_key() && !self.modifiers.super_key() && !alt && !shift
+                    && let Key::Character(ref s) = event.logical_key
+                    && s.len() == 1
+                {
+                    let b = s.as_bytes()[0].to_ascii_lowercase();
+                    if b.is_ascii_lowercase() {
+                        ws.terminal.write_input(&[b - b'a' + 1]);
+                        self.note_user_activity();
+                        return;
+                    }
+                    match b {
+                        b'[' => {
+                            ws.terminal.write_input(b"\x1b");
+                            self.note_user_activity();
+                            return;
+                        }
+                        b'\\' => {
+                            ws.terminal.write_input(b"\x1c");
+                            self.note_user_activity();
+                            return;
+                        }
+                        b']' => {
+                            ws.terminal.write_input(b"\x1d");
+                            self.note_user_activity();
+                            return;
+                        }
+                        b' ' => {
+                            ws.terminal.write_input(&[0x00]);
+                            self.note_user_activity();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if !self.modifiers.control_key() && !self.modifiers.super_key() {
+                    let app_cur = ws.terminal.application_cursor();
+                    let seq: Option<&[u8]> = match event.logical_key {
+                        Key::Named(NamedKey::Enter) => Some(b"\r"),
+                        Key::Named(NamedKey::Backspace) => Some(b"\x7f"),
+                        Key::Named(NamedKey::Tab) if shift => Some(b"\x1b[Z"),
+                        Key::Named(NamedKey::Tab) => Some(b"\t"),
+                        Key::Named(NamedKey::Escape) => Some(b"\x1b"),
+                        Key::Named(NamedKey::ArrowUp) => {
+                            Some(if app_cur { b"\x1bOA" } else { b"\x1b[A" })
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            Some(if app_cur { b"\x1bOB" } else { b"\x1b[B" })
+                        }
+                        Key::Named(NamedKey::ArrowRight) => {
+                            Some(if app_cur { b"\x1bOC" } else { b"\x1b[C" })
+                        }
+                        Key::Named(NamedKey::ArrowLeft) => {
+                            Some(if app_cur { b"\x1bOD" } else { b"\x1b[D" })
+                        }
+                        Key::Named(NamedKey::Home) => {
+                            Some(if app_cur { b"\x1bOH" } else { b"\x1b[H" })
+                        }
+                        Key::Named(NamedKey::End) => {
+                            Some(if app_cur { b"\x1bOF" } else { b"\x1b[F" })
+                        }
+                        Key::Named(NamedKey::PageUp) => Some(b"\x1b[5~"),
+                        Key::Named(NamedKey::PageDown) => Some(b"\x1b[6~"),
+                        Key::Named(NamedKey::Insert) => Some(b"\x1b[2~"),
+                        Key::Named(NamedKey::Delete) => Some(b"\x1b[3~"),
+                        Key::Named(NamedKey::Space) => {
+                            if alt {
+                                Some(b"\x1b ")
+                            } else {
+                                Some(b" ")
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(bytes) = seq {
+                        ws.terminal.write_input(bytes);
+                        self.note_user_activity();
+                        return;
+                    }
                     if let Some(ref txt) = event.text {
                         let clean: String =
                             txt.chars().filter(|&c| c >= ' ' && c != '\u{7f}').collect();
                         if !clean.is_empty() {
-                            ws.terminal.input_line.push_str(&clean);
+                            if alt {
+                                ws.terminal.write_input(b"\x1b");
+                            }
+                            ws.terminal.write_input(clean.as_bytes());
                             self.note_user_activity();
                             return;
                         }
                     }
                 }
+                return;
             }
         }
 
@@ -608,19 +730,12 @@ impl OneTextApp {
                 match ch.as_str() {
                     "c" | "C" => {
                         if let Some(ref mut ws) = self.workspace {
-                            if ws.terminal.input_focused
-                                && ws.docks.bottom_visible
-                                && ws.terminal.running
-                            {
-                                ws.terminal.stop_running_command();
-                            } else {
-                                let id = ws.active_doc_id();
-                                let mut cb = std::mem::take(&mut ws.clipboard);
-                                if let Some(doc) = ws.doc(id) {
-                                    doc.copy_to_clipboard(&mut cb);
-                                }
-                                ws.clipboard = cb;
+                            let id = ws.active_doc_id();
+                            let mut cb = std::mem::take(&mut ws.clipboard);
+                            if let Some(doc) = ws.doc(id) {
+                                doc.copy_to_clipboard(&mut cb);
                             }
+                            ws.clipboard = cb;
                         }
                     }
                     "x" | "X" => {
@@ -660,13 +775,6 @@ impl OneTextApp {
                                 if is_q {
                                     ws.trigger_workspace_search();
                                 }
-                            } else if ws.terminal.input_focused && ws.docks.bottom_visible {
-                                let (txt, _) = ws.clipboard.get_text();
-                                let clean: String = txt
-                                    .chars()
-                                    .filter(|&c| c >= ' ' && c != '\u{7f}')
-                                    .collect();
-                                ws.terminal.input_line.push_str(&clean);
                             } else {
                                 let id = ws.active_doc_id();
                                 let mut cb = std::mem::take(&mut ws.clipboard);

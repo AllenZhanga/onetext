@@ -1,32 +1,34 @@
-//! Built-in Cross-Platform `Terminal` Plugin Host & `Maven` Project Lifecycle Helper.
+//! Built-in Cross-Platform Interactive PTY `Terminal` Plugin Host.
 //!
-//! - Auto-detects host OS (`Linux` / distro, `Windows`, `macOS`), default shell, and native GUI terminal
-//!   (`spinel-terminal`, `ptyxis`, `gnome-terminal`, `konsole`, `xfce4-terminal`, `alacritty`, `kitty`,
-//!   `foot`, `xterm` on Linux; `Windows Terminal (wt.exe)`, `PowerShell`, `cmd.exe` on Windows;
-//!   `iTerm.app` / `Terminal.app` on macOS).
-//! - Launches the native OS terminal directly in the active project directory with one click.
-//! - Also provides a non-blocking embedded command runner in the bottom `Terminal` dock (`Ctrl+J`).
+//! - Spawns a real interactive OS shell inside a pseudo-terminal (`portable-pty` ConPTY/POSIX PTY)
+//!   with full ANSI / 256-color / TrueColor / alternate screen / scrollback emulation (`vt100`).
+//! - Lazily starts only when the bottom Terminal dock is opened or a plugin (e.g. Maven) runs a command,
+//!   preserving `< 15ms` cold-start TTFF and `0%` idle CPU (blocking reader thread wakes the UI only on output).
+//! - Also auto-detects and launches external native OS GUI terminals (`Terminal.app` / `iTerm2` on macOS,
+//!   `spinel-terminal` / `gnome-terminal` / `konsole` / `wezterm` / etc. on Linux, `wt.exe` / PowerShell on Windows).
 
 use std::env;
-use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use crate::file_tree::ProjectRoot;
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-/// Standard Maven lifecycle goals exposed by the Left `Maven` plugin.
-pub const MAVEN_LIFECYCLE_GOALS: [&str; 6] = [
-    "clean", "validate", "compile", "test", "package", "install",
-];
+const DEFAULT_PTY_ROWS: u16 = 14;
+const DEFAULT_PTY_COLS: u16 = 100;
+const SCROLLBACK_LINES: usize = 2000;
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeTerminalProgram {
-    LinuxArg { bin: String, dir_flag: &'static str, equals_style: bool },
+    LinuxArg {
+        bin: String,
+        dir_flag: &'static str,
+        equals_style: bool,
+    },
     LinuxWezterm(String),
     LinuxPlain(String),
     MacApp(String),
@@ -72,7 +74,7 @@ impl DetectedTerminalEnv {
 
     #[cfg(target_os = "linux")]
     fn detect_linux() -> Self {
-        let distro = fs::read_to_string("/etc/os-release")
+        let distro = std::fs::read_to_string("/etc/os-release")
             .ok()
             .and_then(|s| {
                 s.lines()
@@ -96,7 +98,6 @@ impl DetectedTerminalEnv {
             .unwrap_or("bash")
             .to_string();
 
-        // Check `$TERMINAL` override first, then probe popular Linux / SpinelOS GUI terminals in `$PATH`
         if let Ok(custom_term) = env::var("TERMINAL") {
             let trimmed = custom_term.trim();
             if !trimmed.is_empty() && command_in_path(trimmed) {
@@ -230,6 +231,7 @@ impl DetectedTerminalEnv {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn command_in_path(program: &str) -> bool {
     let p = Path::new(program);
     if p.is_absolute() {
@@ -251,22 +253,165 @@ fn command_in_path(program: &str) -> bool {
     false
 }
 
-/// Live runtime state for the built-in `Terminal` bottom dock plugin.
-pub struct TerminalPluginHost {
-    pub env: DetectedTerminalEnv,
-    pub input_line: String,
-    pub input_focused: bool,
-    pub output_lines: Vec<String>,
-    /// Lines scrolled up from the bottom of `output_lines` (`0` = pinned to latest output).
-    pub scroll_offset_lines: usize,
-    pub running: bool,
-    active_pid: Arc<AtomicU32>,
-    rx: Option<Receiver<TerminalMsg>>,
+struct PtySession {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    parser: Arc<Mutex<vt100::Parser>>,
+    dirty: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    rows: u16,
+    cols: u16,
+    cwd: PathBuf,
 }
 
-enum TerminalMsg {
-    Line(String),
-    Done(i32),
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl PtySession {
+    fn spawn(
+        env_info: &DetectedTerminalEnv,
+        cwd: &Path,
+        rows: u16,
+        cols: u16,
+        wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, String> {
+        let target_dir = resolve_valid_cwd(cwd);
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| format!("无法创建伪终端 (PTY): {e}"))?;
+
+        let mut cmd = CommandBuilder::new(&env_info.shell_program);
+        cmd.cwd(&target_dir);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        if env::var_os("LANG").is_none() {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
+
+        // On macOS, launch login shell when started from `.app` bundle so Homebrew/Java/Maven PATH is loaded
+        #[cfg(target_os = "macos")]
+        {
+            let lower = env_info.shell_label.to_ascii_lowercase();
+            if lower.contains("zsh") || lower.contains("bash") || lower.contains("sh") {
+                cmd.arg("-l");
+            }
+        }
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("启动 Shell ({}) 失败: {e}", env_info.shell_program))?;
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("获取 PTY 读取通道失败: {e}"))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("获取 PTY 写入通道失败: {e}"))?;
+
+        let nz_rows = NonZeroU16::new(rows.max(1)).unwrap_or(NonZeroU16::MIN);
+        let nz_cols = NonZeroU16::new(cols.max(1)).unwrap_or(NonZeroU16::MIN);
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            nz_rows,
+            nz_cols,
+            SCROLLBACK_LINES,
+        )));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let exited = Arc::new(AtomicBool::new(false));
+
+        let parser_bg = Arc::clone(&parser);
+        let dirty_bg = Arc::clone(&dirty);
+        let exited_bg = Arc::clone(&exited);
+
+        std::thread::Builder::new()
+            .name("onetext-pty-reader".into())
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Ok(mut p) = parser_bg.lock() {
+                                p.process(&buf[..n]);
+                            }
+                            dirty_bg.store(true, Ordering::Release);
+                            if let Some(ref cb) = wakeup {
+                                cb();
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                exited_bg.store(true, Ordering::Release);
+                dirty_bg.store(true, Ordering::Release);
+                if let Some(ref cb) = wakeup {
+                    cb();
+                }
+            })
+            .map_err(|e| format!("启动 PTY 读取线程失败: {e}"))?;
+
+        Ok(Self {
+            master: pair.master,
+            writer,
+            child,
+            parser,
+            dirty,
+            exited,
+            rows,
+            cols,
+            cwd: target_dir,
+        })
+    }
+}
+
+fn resolve_valid_cwd(cwd: &Path) -> PathBuf {
+    if cwd.is_dir() {
+        cwd.to_path_buf()
+    } else {
+        env::current_dir()
+            .or_else(|_| env::var("HOME").map(PathBuf::from))
+            .unwrap_or_else(|_| PathBuf::from("."))
+    }
+}
+
+fn shell_escape_cd(dir: &Path) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("cd /d \"{}\"", dir.to_string_lossy().replace('"', ""))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let s = dir.to_string_lossy();
+        format!("cd '{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Live runtime state for the built-in interactive PTY `Terminal` bottom dock plugin.
+pub struct TerminalPluginHost {
+    pub env: DetectedTerminalEnv,
+    pub input_focused: bool,
+    /// Lines scrolled up from the live bottom (`0` = pinned to live prompt).
+    pub scroll_offset_lines: usize,
+    pub current_cwd: PathBuf,
+    pub last_error: Option<String>,
+    rows: u16,
+    cols: u16,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    session: Option<PtySession>,
 }
 
 impl Default for TerminalPluginHost {
@@ -275,127 +420,206 @@ impl Default for TerminalPluginHost {
     }
 }
 
-impl Drop for TerminalPluginHost {
-    fn drop(&mut self) {
-        self.terminate_active_process_tree();
-    }
-}
-
 impl TerminalPluginHost {
     pub fn new() -> Self {
         let env = DetectedTerminalEnv::detect();
-        let welcome = format!(
-            "[Terminal] 已识别系统: {}  |  Shell: {}  |  本地终端: {}",
-            env.os_label, env.shell_label, env.native_terminal_label
-        );
         Self {
             env,
-            input_line: String::new(),
             input_focused: false,
-            output_lines: vec![
-                welcome,
-                "提示: 点击右上角「打开本地系统终端」可拉起系统原生终端，或在下方输入命令按 Enter 直接执行。".into(),
-            ],
             scroll_offset_lines: 0,
-            running: false,
-            active_pid: Arc::new(AtomicU32::new(0)),
-            rx: None,
+            current_cwd: resolve_valid_cwd(Path::new(".")),
+            last_error: None,
+            rows: DEFAULT_PTY_ROWS,
+            cols: DEFAULT_PTY_COLS,
+            wakeup: None,
+            session: None,
         }
     }
 
-    pub fn clear_output(&mut self) {
-        self.output_lines.clear();
+    pub fn set_wakeup(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.wakeup = Some(cb);
+    }
+
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| !s.exited.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn grid_size(&self) -> (u16, u16) {
+        (self.rows, self.cols)
+    }
+
+    /// Lazily spawns the interactive shell PTY if not running (or exited).
+    pub fn ensure_started(&mut self, cwd: &Path) {
+        if self.is_alive() {
+            return;
+        }
+        self.restart_shell(cwd);
+    }
+
+    /// Tears down any existing shell session and starts a fresh interactive shell in `cwd`.
+    pub fn restart_shell(&mut self, cwd: &Path) {
+        let target_dir = resolve_valid_cwd(cwd);
+        self.session = None;
         self.scroll_offset_lines = 0;
-        self.push_line(format!(
-            "[Terminal] {} · {}",
-            self.env.os_label, self.env.native_terminal_label
-        ));
-    }
-
-    fn terminate_active_process_tree(&self) -> bool {
-        let pid = self.active_pid.swap(0, Ordering::SeqCst);
-        if pid == 0 {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            // Negative PID targets the entire process group created via `process_group(0)`
-            let pgid = format!("-{pid}");
-            let _ = Command::new("kill")
-                .args(["-TERM", &pgid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        true
-    }
-
-    /// Stops any currently running background command cleanly (`Ctrl+C` / `[停止]` button).
-    pub fn stop_running_command(&mut self) {
-        if self.terminate_active_process_tree() || self.running {
-            self.running = false;
-            self.rx = None;
-            self.push_line("[已终止当前运行命令]".into());
-            self.scroll_offset_lines = 0;
-        }
-    }
-
-    fn push_line(&mut self, line: String) {
-        const MAX_LINES: usize = 200;
-        self.output_lines.push(line);
-        if self.output_lines.len() > MAX_LINES {
-            let drain_n = self.output_lines.len() - MAX_LINES;
-            self.output_lines.drain(0..drain_n);
-        }
-    }
-
-    /// Drains non-blocking background command output (`true` if new lines arrived).
-    pub fn poll_output(&mut self) -> bool {
-        let mut changed = false;
-        let mut finished = false;
-        let mut pending = Vec::new();
-        if let Some(ref rx) = self.rx {
-            while let Ok(msg) = rx.try_recv() {
-                pending.push(msg);
+        self.current_cwd = target_dir.clone();
+        match PtySession::spawn(
+            &self.env,
+            &target_dir,
+            self.rows,
+            self.cols,
+            self.wakeup.clone(),
+        ) {
+            Ok(sess) => {
+                self.last_error = None;
+                self.session = Some(sess);
+            }
+            Err(e) => {
+                self.last_error = Some(e);
             }
         }
-        for msg in pending {
-            changed = true;
-            match msg {
-                TerminalMsg::Line(l) => self.push_line(l),
-                TerminalMsg::Done(code) => {
-                    if code != 0 {
-                        self.push_line(format!("[进程退出，状态码: {code}]"));
-                    }
-                    finished = true;
+    }
+
+    /// Resizes the active PTY (`TIOCSWINSZ`) and `vt100` screen buffer when the bottom dock changes size.
+    pub fn resize_pty(&mut self, rows: u16, cols: u16) {
+        let r = rows.clamp(4, 200);
+        let c = cols.clamp(20, 400);
+        self.rows = r;
+        self.cols = c;
+        if let Some(ref mut sess) = self.session
+            && (sess.rows != r || sess.cols != c)
+        {
+            let _ = sess.master.resize(PtySize {
+                rows: r,
+                cols: c,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+            if let Ok(mut p) = sess.parser.lock() {
+                let nz_r = NonZeroU16::new(r.max(1)).unwrap_or(NonZeroU16::MIN);
+                let nz_c = NonZeroU16::new(c.max(1)).unwrap_or(NonZeroU16::MIN);
+                p.screen_mut().set_size(nz_r, nz_c);
+            }
+            sess.rows = r;
+            sess.cols = c;
+            sess.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Writes raw keystroke / UTF-8 / escape bytes directly to the interactive PTY shell.
+    pub fn write_input(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(ref mut sess) = self.session {
+            if self.scroll_offset_lines != 0 {
+                self.scroll_offset_lines = 0;
+                if let Ok(mut p) = sess.parser.lock() {
+                    p.screen_mut().set_scrollback(0);
                 }
             }
+            let _ = sess.writer.write_all(bytes);
+            let _ = sess.writer.flush();
+            sess.dirty.store(true, Ordering::Release);
         }
-        if finished {
-            self.active_pid.store(0, Ordering::SeqCst);
-            self.running = false;
-            self.rx = None;
+    }
+
+    /// Runs a command (e.g. from Maven Explorer) directly inside the live interactive shell.
+    pub fn run_command_in_shell(&mut self, cmd: &str, cwd: &Path) {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return;
         }
-        changed
+        let target_dir = resolve_valid_cwd(cwd);
+        let was_alive = self.is_alive();
+        if !was_alive {
+            self.restart_shell(&target_dir);
+        }
+        let needs_cd = was_alive
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.cwd != target_dir);
+        let line = if needs_cd {
+            if let Some(ref mut s) = self.session {
+                s.cwd = target_dir.clone();
+            }
+            self.current_cwd = target_dir.clone();
+            format!("{} && {}\r", shell_escape_cd(&target_dir), trimmed)
+        } else {
+            format!("{trimmed}\r")
+        };
+        self.write_input(line.as_bytes());
+    }
+
+    /// Sends `Ctrl+C` (`ETX`, `0x03`) to the interactive shell foreground process.
+    pub fn send_interrupt(&mut self) {
+        self.write_input(b"\x03");
+    }
+
+    /// Clears scrollback and sends `Ctrl+L` so the shell redraws a clean prompt at the top.
+    pub fn clear_output(&mut self) {
+        self.scroll_offset_lines = 0;
+        if let Some(ref mut sess) = self.session {
+            if let Ok(mut p) = sess.parser.lock() {
+                p.screen_mut().set_scrollback(0);
+            }
+            let _ = sess.writer.write_all(b"\x0c");
+            let _ = sess.writer.flush();
+            sess.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Scrolls the terminal scrollback buffer (`delta < 0` scrolls up into history).
+    pub fn scroll_lines(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let Some(ref sess) = self.session else {
+            return;
+        };
+        let next = (self.scroll_offset_lines as isize - delta).clamp(0, SCROLLBACK_LINES as isize)
+            as usize;
+        if let Ok(mut p) = sess.parser.lock() {
+            p.screen_mut().set_scrollback(next);
+            self.scroll_offset_lines = p.screen().scrollback();
+        }
+        sess.dirty.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if new PTY output arrived since the last poll.
+    pub fn poll_output(&mut self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.dirty.swap(false, Ordering::AcqRel))
+    }
+
+    /// Borrows the current `vt100::Screen` snapshot for zero-copy rendering.
+    pub fn with_screen<R>(&self, f: impl FnOnce(&vt100::Screen) -> R) -> Option<R> {
+        let sess = self.session.as_ref()?;
+        let guard = sess.parser.lock().ok()?;
+        Some(f(guard.screen()))
+    }
+
+    /// Returns the currently visible terminal text (used for `Cmd+C` / `Ctrl+Shift+C` copy).
+    pub fn visible_text(&self) -> String {
+        self.with_screen(|s| s.contents()).unwrap_or_default()
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.with_screen(|s| s.application_cursor()).unwrap_or(false)
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.with_screen(|s| s.bracketed_paste()).unwrap_or(false)
     }
 
     /// Spawns the OS-appropriate native GUI terminal window directly at `cwd`!
     pub fn launch_native_os_terminal(&mut self, cwd: &Path) -> Result<String, String> {
-        let target_dir = if cwd.is_dir() {
-            cwd.to_path_buf()
-        } else {
-            env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        };
+        let target_dir = resolve_valid_cwd(cwd);
 
         let mut cmd = match &self.env.program {
             NativeTerminalProgram::LinuxArg {
@@ -453,195 +677,11 @@ impl TerminalPluginHost {
             )
         })?;
 
-        let msg = format!(
+        Ok(format!(
             "已启动 {} ({}) — 目录: {}",
             self.env.native_terminal_label,
             self.env.os_label,
             target_dir.display()
-        );
-        self.push_line(format!("$ [打开系统终端] {msg}"));
-        Ok(msg)
+        ))
     }
-
-    /// Runs a shell command asynchronously inside `cwd` and streams stdout/stderr to the bottom Terminal panel.
-    pub fn run_command_async(&mut self, raw_cmd: &str, cwd: &Path) {
-        let trimmed = raw_cmd.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        // Prevent orphan background processes if a previous command was still running
-        let _ = self.terminate_active_process_tree();
-        self.scroll_offset_lines = 0;
-
-        let target_dir = if cwd.is_dir() {
-            cwd.to_path_buf()
-        } else {
-            env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        };
-
-        self.push_line(format!("{} $ {}", target_dir.display(), trimmed));
-        let cmd_owned = trimmed.to_string();
-        let shell_prog = self.env.shell_program.clone();
-        let (tx, rx) = mpsc::channel();
-        let pid_slot = Arc::new(AtomicU32::new(0));
-        self.active_pid = Arc::clone(&pid_slot);
-        self.running = true;
-        self.rx = Some(rx);
-
-        std::thread::spawn(move || {
-            let mut command = {
-                #[cfg(target_os = "windows")]
-                {
-                    let lower = shell_prog.to_ascii_lowercase();
-                    if lower.contains("powershell") || lower.contains("pwsh") {
-                        let mut c = Command::new(&shell_prog);
-                        c.args(["-NoProfile", "-Command", &cmd_owned]);
-                        c
-                    } else {
-                        let mut c = Command::new("cmd");
-                        c.args(["/C", &cmd_owned]);
-                        c
-                    }
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    use std::os::unix::process::CommandExt;
-                    let mut c = Command::new(&shell_prog);
-                    c.args(["-c", &cmd_owned]);
-                    c.process_group(0);
-                    c
-                }
-            };
-
-            command
-                .current_dir(&target_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            match command.spawn() {
-                Ok(mut child) => {
-                    pid_slot.store(child.id(), Ordering::SeqCst);
-                    let err_join = child.stderr.take().map(|err_pipe| {
-                        let tx_err = tx.clone();
-                        std::thread::spawn(move || {
-                            for line in BufReader::new(err_pipe).lines().map_while(Result::ok) {
-                                let _ = tx_err.send(TerminalMsg::Line(line));
-                            }
-                        })
-                    });
-                    if let Some(out_pipe) = child.stdout.take() {
-                        for line in BufReader::new(out_pipe).lines().map_while(Result::ok) {
-                            let _ = tx.send(TerminalMsg::Line(line));
-                        }
-                    }
-                    // Join stderr reader BEFORE sending Done so trailing compilation errors are never lost!
-                    if let Some(handle) = err_join {
-                        let _ = handle.join();
-                    }
-                    let code = child.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(-1);
-                    pid_slot.store(0, Ordering::SeqCst);
-                    let _ = tx.send(TerminalMsg::Done(code));
-                }
-                Err(e) => {
-                    pid_slot.store(0, Ordering::SeqCst);
-                    let _ = tx.send(TerminalMsg::Line(format!("执行失败: {e}")));
-                    let _ = tx.send(TerminalMsg::Done(-1));
-                }
-            }
-        });
-    }
-}
-
-/// Discovered Maven module (`pom.xml`) inside mounted workspace projects.
-#[derive(Clone, Debug)]
-pub struct MavenProjectModule {
-    pub display_name: String,
-    pub dir: PathBuf,
-}
-
-/// Scans mounted project roots (and immediate child directories) for `pom.xml`.
-pub fn discover_maven_modules(projects: &[ProjectRoot]) -> Vec<MavenProjectModule> {
-    let mut modules = Vec::new();
-    for proj in projects {
-        let root_pom = proj.path.join("pom.xml");
-        if root_pom.is_file() {
-            let artifact = extract_pom_artifact_id(&root_pom).unwrap_or_else(|| proj.name.clone());
-            modules.push(MavenProjectModule {
-                display_name: artifact,
-                dir: proj.path.clone(),
-            });
-        }
-        if let Ok(entries) = fs::read_dir(&proj.path) {
-            let mut subdirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            subdirs.sort();
-            for sub in subdirs.into_iter().take(24) {
-                let sub_pom = sub.join("pom.xml");
-                if sub_pom.is_file() {
-                    let fallback = sub
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("module")
-                        .to_string();
-                    let artifact = extract_pom_artifact_id(&sub_pom).unwrap_or(fallback);
-                    modules.push(MavenProjectModule {
-                        display_name: artifact,
-                        dir: sub,
-                    });
-                }
-            }
-        }
-    }
-    modules
-}
-
-fn extract_pom_artifact_id(pom_path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(pom_path).ok()?;
-    // Skip `<parent>...</parent>` block if present so we pick the project's own `<artifactId>`
-    let search_slice = if let Some(after_parent) = raw.split("</parent>").nth(1) {
-        after_parent
-    } else {
-        raw.as_str()
-    };
-    let start = search_slice.find("<artifactId>")? + "<artifactId>".len();
-    let end = search_slice[start..].find("</artifactId>")? + start;
-    let id = search_slice[start..end].trim();
-    (!id.is_empty()).then(|| id.to_string())
-}
-
-/// Builds a safe Maven CLI command for `goal`, preferring project-local `mvnw` / `mvnw.cmd` Wrapper when present.
-pub fn resolve_maven_invocation(dir: &Path, goal: &str) -> String {
-    let safe_goal: String = goal
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
-        .collect();
-    let final_goal = if safe_goal.is_empty() {
-        "compile"
-    } else {
-        safe_goal.as_str()
-    };
-
-    #[cfg(target_os = "windows")]
-    {
-        if dir.join("mvnw.cmd").is_file() {
-            return format!(".\\mvnw.cmd {final_goal}");
-        }
-        if dir.parent().is_some_and(|p| p.join("mvnw.cmd").is_file()) {
-            return format!("..\\mvnw.cmd {final_goal}");
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if dir.join("mvnw").is_file() {
-            return format!("./mvnw {final_goal}");
-        }
-        if dir.parent().is_some_and(|p| p.join("mvnw").is_file()) {
-            return format!(" ../mvnw {final_goal}").trim().to_string();
-        }
-    }
-    format!("mvn {final_goal}")
 }

@@ -1,6 +1,7 @@
 //! UI Action dispatcher & OS dialog triggers for [`OneTextApp`].
 
-use onetext_workspace::{SearchInputField, WorkspaceModal, resolve_maven_invocation};
+use onetext_workspace::SearchInputField;
+use onetext_workspace::WorkspaceModal;
 
 use crate::platform_os::{spawn_native_folder_picker, spawn_native_save_file_picker};
 use crate::ui_types::{AppMenuCategory, AppOverlayMenu, ContextTarget, UiAction};
@@ -130,6 +131,9 @@ impl OneTextApp {
             UiAction::SelectLeftActivity(panel_id) => {
                 ws.left_panel_scroll_y_px = 0.0;
                 ws.select_left_activity(&panel_id);
+                if ws.sidebar_visible && ws.docks.active_left_panel == "onetext.maven" && !ws.maven.initialized {
+                    ws.maven.refresh(ws.file_tree.projects());
+                }
                 if ws.sidebar_visible && ws.docks.active_left_panel == "onetext.search" {
                     ws.terminal.input_focused = false;
                     ws.project_search.active_field = SearchInputField::Query;
@@ -170,23 +174,47 @@ impl OneTextApp {
             }
             UiAction::FocusTerminalInput => {
                 ws.project_search.active_field = SearchInputField::None;
+                ws.ensure_terminal_started();
                 ws.terminal.input_focused = true;
             }
-            UiAction::SubmitTerminalCommand => {
-                let cmd = std::mem::take(&mut ws.terminal.input_line);
-                if !cmd.trim().is_empty() {
-                    ws.run_terminal_command(&cmd, None);
-                }
-            }
-            UiAction::StopTerminalCommand => {
-                ws.terminal.stop_running_command();
+            UiAction::RestartTerminalShell => {
+                let dir = ws.active_working_dir();
+                ws.terminal.restart_shell(&dir);
+                ws.terminal.input_focused = true;
             }
             UiAction::ClearTerminalOutput => {
                 ws.terminal.clear_output();
             }
-            UiAction::RunMavenGoal { dir, goal } => {
-                let cmd = resolve_maven_invocation(&dir, &goal);
-                ws.run_terminal_command(&cmd, Some(dir));
+            UiAction::RefreshMavenExplorer => {
+                ws.maven.refresh(ws.file_tree.projects());
+                let count = ws.maven.projects.len();
+                ws.status_notice = Some(format!("Maven 项目已刷新（共 {count} 个根项目）"));
+            }
+            UiAction::ToggleMavenNode(key) => {
+                ws.maven.toggle_node(&key);
+            }
+            UiAction::ToggleMavenSkipTests => {
+                ws.maven.skip_tests = !ws.maven.skip_tests;
+            }
+            UiAction::ToggleMavenOffline => {
+                ws.maven.offline = !ws.maven.offline;
+            }
+            UiAction::ToggleMavenProfile(id) => {
+                ws.maven.toggle_profile(&id);
+            }
+            UiAction::OpenMavenPom(path) => {
+                if let Err(e) = ws.open_or_focus_file(path) {
+                    ws.status_notice = Some(e);
+                }
+                self.update_window_title();
+            }
+            UiAction::RunMavenGoal {
+                pom_path,
+                dir,
+                goal,
+            } => {
+                let (cmd, work_dir) = ws.maven.build_command(&pom_path, &dir, &goal);
+                ws.run_terminal_command(&cmd, Some(work_dir));
             }
             UiAction::FocusTab(id) => {
                 ws.focus_doc(id);

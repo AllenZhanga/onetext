@@ -527,6 +527,15 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                     win.request_redraw();
                 }
             }
+            AppUserEvent::TerminalWakeup => {
+                let mut should_redraw = false;
+                if let Some(ref mut ws) = self.workspace {
+                    should_redraw = ws.terminal.poll_output();
+                }
+                if should_redraw && let Some(ref win) = self.window {
+                    win.request_redraw();
+                }
+            }
         }
     }
 
@@ -592,6 +601,10 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
         let wakeup_proxy = self.event_proxy.clone();
         ws.collab.set_wakeup(Arc::new(move || {
             let _ = wakeup_proxy.send_event(AppUserEvent::CollabWakeup);
+        }));
+        let term_proxy = self.event_proxy.clone();
+        ws.terminal.set_wakeup(Arc::new(move || {
+            let _ = term_proxy.send_event(AppUserEvent::TerminalWakeup);
         }));
         if let Some(url) = self.initial_collab_url.take() {
             let _ = ws.join_collab_url(&url, None, None);
@@ -705,7 +718,7 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
             {
                 win.request_redraw();
             }
-            if ws.terminal.running || ws.project_search.searching {
+            if ws.project_search.searching {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
                     now + Duration::from_millis(35),
                 ));

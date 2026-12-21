@@ -125,7 +125,7 @@ impl Default for WorkbenchDockState {
         Self {
             active_left_panel: "onetext.explorer".into(),
             bottom_visible: false,
-            bottom_height_px: 216.0,
+            bottom_height_px: 260.0,
             active_bottom_panel: "onetext.terminal".into(),
             right_visible: false,
             right_width_px: 290.0,
@@ -212,12 +212,12 @@ impl ExtensionRegistry {
             name: "Terminal".into(),
             version: "0.2.0".into(),
             author: "OneText".into(),
-            summary: "自动识别系统并打开本地终端".into(),
+            summary: "内置交互式 PTY 终端与系统终端".into(),
             detail_intro: vec![
-                "内置跨平台本地终端插件，插件自身声明挂载于「底部面板 (Bottom)」。".into(),
-                "• 自动识别当前操作系统（Linux / SpinelOS、Windows、macOS）与默认 Shell。".into(),
-                "• 自动探测本机系统终端（如 spinel-terminal、gnome-terminal、konsole、Windows Terminal、PowerShell、macOS Terminal.app），一键在当前项目目录拉起系统原生终端。".into(),
-                "• 底部面板内置快捷命令栏，可直接输入命令异步执行并实时查看标准输出。".into(),
+                "内置跨平台交互式 PTY Shell 终端插件，由插件清单声明挂载于「底部面板 (Bottom)」。".into(),
+                "• 直接在编辑器底部启动真实本机 Shell（macOS zsh/bash 登录环境、Linux $SHELL、Windows PowerShell/CMD ConPTY），支持 Tab 补全、上下历史、Ctrl+C/D/L/R 与完整 ANSI 颜色渲染。".into(),
+                "• 自动探测本机系统终端（iTerm2 / Terminal.app、spinel-terminal / gnome-terminal / konsole / wezterm、Windows Terminal），一键在当前项目目录拉起外部终端。".into(),
+                "• 阻塞读取线程按需唤醒 UI，空闲时 0% CPU 占用；打开面板时才懒启动 Shell。".into(),
             ],
             slot: DockSlot::BottomPanel,
             panel_id: "onetext.terminal".into(),
@@ -234,7 +234,7 @@ impl ExtensionRegistry {
             icon: ActivityIconId::Terminal,
             plugin_id: "onetext.terminal".into(),
             builtin: true,
-            description: "自动识别系统并打开本地终端".into(),
+            description: "内置交互式 PTY 终端与系统终端".into(),
         });
 
         // 3. Official Plugin #2: Installable `Maven` (self-defines `slot = LeftPrimary`)
@@ -243,12 +243,12 @@ impl ExtensionRegistry {
             name: "Maven".into(),
             version: "0.2.0".into(),
             author: "OneText".into(),
-            summary: "Maven 项目识别与生命周期构建".into(),
+            summary: "VS Code 风格 Maven 项目资源管理器".into(),
             detail_intro: vec![
-                "Java Maven 项目构建管理插件，由插件清单声明挂载于「左侧边栏 (Left)」。".into(),
-                "• 点击「安装」后自动写入 plugin.toml 并动态在左侧活动栏生成 Maven 图标，卸载后立即移除。".into(),
-                "• 自动扫描当前工作台已挂载项目中的 pom.xml 模块。".into(),
-                "• 提供 clean、validate、compile、test、package、install 生命周期一键执行，并联动底部 Terminal 输出构建结果。".into(),
+                "Java Maven 项目资源管理器插件，由插件清单声明挂载于「左侧边栏 (Left)」。".into(),
+                "• 自动递归解析 pom.xml 构建多模块树（支持展开/折叠 Modules、Lifecycle 9 阶段、Plugins、Dependencies 与 Profiles）。".into(),
+                "• 提供 -DskipTests、-o（离线模式）、-P<profile> 快捷开关、刷新与 pom.xml 一键打开。".into(),
+                "• 点击任意 Lifecycle / Plugin Goal 自动优先使用项目 mvnw 并在底部交互式 PTY 终端中彩色执行。".into(),
             ],
             slot: DockSlot::LeftPrimary,
             panel_id: "onetext.maven".into(),
