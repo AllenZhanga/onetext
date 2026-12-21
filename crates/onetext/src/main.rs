@@ -34,7 +34,7 @@ use onetext_gpu::{
 };
 use onetext_workspace::{TAB_SPACES, Workspace, WorkspaceModal, default_config_dir};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
@@ -145,13 +145,13 @@ pub(crate) struct OneTextApp {
     pub(crate) logical_font_pt: f32,
     pub(crate) scale_factor: f64,
     pub(crate) modifiers: ModifiersState,
-    pub(crate) cursor_pos_px: PhysicalPosition<f64>,
+    pub(crate) cursor_pos_logical: LogicalPosition<f64>,
     pub(crate) mouse_selecting_pane: Option<usize>,
     pub(crate) block_drag: Option<BlockDragSession>,
     pub(crate) scrollbar_drag: Option<ScrollbarDragSession>,
     pub(crate) overlay_menu: AppOverlayMenu,
     pub(crate) pending_quit: bool,
-    pub(crate) last_click: Option<(Instant, PhysicalPosition<f64>)>,
+    pub(crate) last_click: Option<(Instant, LogicalPosition<f64>)>,
     pub(crate) focused: bool,
 
     last_input_time: Instant,
@@ -214,7 +214,7 @@ impl OneTextApp {
             logical_font_pt: BASE_FONT_SIZE_PT,
             scale_factor: 1.0,
             modifiers: ModifiersState::empty(),
-            cursor_pos_px: PhysicalPosition::new(0.0, 0.0),
+            cursor_pos_logical: LogicalPosition::new(0.0, 0.0),
             mouse_selecting_pane: None,
             block_drag: None,
             scrollbar_drag: None,
@@ -289,7 +289,7 @@ impl OneTextApp {
         }
 
         let frame_t0 = Instant::now();
-        let (vw, vh) = renderer.viewport_size();
+        let (vw, vh) = renderer.logical_viewport_size();
         if self.rss_mb == 0.0 {
             self.rss_mb = current_rss_mb();
         }
@@ -301,8 +301,8 @@ impl OneTextApp {
             last_frame_us: self.last_frame_us,
             rss_mb: self.rss_mb,
             cursor_visible: self.cursor_visible && self.focused,
-            mouse_x: self.cursor_pos_px.x as f32,
-            mouse_y: self.cursor_pos_px.y as f32,
+            mouse_x: self.cursor_pos_logical.x as f32,
+            mouse_y: self.cursor_pos_logical.y as f32,
             dragging_block: self
                 .block_drag
                 .as_ref()
@@ -339,14 +339,8 @@ impl OneTextApp {
             self.last_ime_rect = ime_key;
             let cell_w = shaper.metrics().cell_width_px;
             window.set_ime_cursor_area(
-                LogicalPosition::new(
-                    cx as f64 / self.scale_factor,
-                    cy as f64 / self.scale_factor,
-                ),
-                LogicalSize::new(
-                    (cell_w as f64 / self.scale_factor).max(2.0),
-                    (clh as f64 / self.scale_factor).max(14.0),
-                ),
+                LogicalPosition::new(cx as f64, cy as f64),
+                LogicalSize::new((cell_w as f64).max(2.0), (clh as f64).max(14.0)),
             );
         }
 
@@ -560,7 +554,7 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                 .expect("Failed to create native OS window"),
         );
         window.set_ime_allowed(true);
-        self.scale_factor = window.scale_factor();
+        self.scale_factor = window.scale_factor().max(0.5);
 
         let (mut shaper, workspace) = self
             .boot_payload
@@ -571,11 +565,9 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
             .expect("content_task panicked")
             .expect("Failed to initialize fonts or workspace");
 
-        let physical_font_px = (self.logical_font_pt * self.scale_factor as f32).round();
-        if (physical_font_px - shaper.metrics().font_size_px).abs() > 0.1 {
-            shaper.set_font_size(physical_font_px);
-            shaper.warm_ascii();
-        }
+        shaper.set_scale_factor(self.scale_factor as f32);
+        shaper.set_font_size(self.logical_font_pt.round());
+        shaper.warm_ascii();
 
         let prewarmed = self
             .boot_payload
@@ -649,10 +641,13 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.scale_factor = scale_factor;
+                self.scale_factor = scale_factor.max(0.5);
                 if let Some(ref mut shaper) = self.shaper {
-                    shaper.set_font_size((self.logical_font_pt * scale_factor as f32).round());
+                    shaper.set_scale_factor(self.scale_factor as f32);
                     shaper.warm_ascii();
+                }
+                if let Some(ref mut renderer) = self.renderer {
+                    renderer.set_scale_factor(self.scale_factor as f32);
                 }
                 if let Some(ref win) = self.window {
                     win.request_redraw();

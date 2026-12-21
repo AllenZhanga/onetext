@@ -285,9 +285,10 @@ impl OneTextApp {
     }
 
     pub(crate) fn handle_cursor_moved(&mut self, position: PhysicalPosition<f64>) {
-        self.cursor_pos_px = position;
-        let mx = position.x as f32;
-        let my = position.y as f32;
+        let logical = position.to_logical::<f64>(self.scale_factor.max(0.5));
+        self.cursor_pos_logical = logical;
+        let mx = logical.x as f32;
+        let my = logical.y as f32;
 
         // Cascading App Menu auto-switches active category on hover (Reference Image 2 UX!)
         if let AppOverlayMenu::AppMenu { active_category } = self.overlay_menu
@@ -429,8 +430,8 @@ impl OneTextApp {
     pub(crate) fn handle_left_mouse(&mut self, state: ElementState) {
         match state {
             ElementState::Pressed => {
-            let mx = self.cursor_pos_px.x as f32;
-            let my = self.cursor_pos_px.y as f32;
+            let mx = self.cursor_pos_logical.x as f32;
+            let my = self.cursor_pos_logical.y as f32;
 
             // Check hit regions front-to-back (`rev()` so close buttons & floating popups take precedence!)
             if let Some((_, action)) = self
@@ -517,10 +518,10 @@ impl OneTextApp {
                     let now = Instant::now();
                     let is_double_click = self.last_click.is_some_and(|(t, pos)| {
                         now.duration_since(t) <= DOUBLE_CLICK_WINDOW
-                            && (pos.x - self.cursor_pos_px.x).abs() < 6.0
-                            && (pos.y - self.cursor_pos_px.y).abs() < 6.0
+                            && (pos.x - self.cursor_pos_logical.x).abs() < 6.0
+                            && (pos.y - self.cursor_pos_logical.y).abs() < 6.0
                     });
-                    self.last_click = Some((now, self.cursor_pos_px));
+                    self.last_click = Some((now, self.cursor_pos_logical));
 
                     let alt = self.modifiers.alt_key();
                     let shift = self.modifiers.shift_key();
@@ -565,8 +566,8 @@ impl OneTextApp {
     }
 
     pub(crate) fn handle_right_mouse_pressed(&mut self) {
-        let mx = self.cursor_pos_px.x as f32;
-        let my = self.cursor_pos_px.y as f32;
+        let mx = self.cursor_pos_logical.x as f32;
+        let my = self.cursor_pos_logical.y as f32;
         if let Some((_, target)) = self
             .last_ui
             .context_regions
@@ -596,8 +597,8 @@ impl OneTextApp {
     }
 
     pub(crate) fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
-        let mx = self.cursor_pos_px.x as f32;
-        let my = self.cursor_pos_px.y as f32;
+        let mx = self.cursor_pos_logical.x as f32;
+        let my = self.cursor_pos_logical.y as f32;
         let (Some(ws), Some(shaper)) = (self.workspace.as_mut(), self.shaper.as_ref())
         else {
             return;
@@ -608,7 +609,10 @@ impl OneTextApp {
                 -lx * metrics.cell_width_px * 3.0,
                 -(ly as f64) * (metrics.line_height_px as f64) * 3.0,
             ),
-            MouseScrollDelta::PixelDelta(px) => (-px.x as f32, -px.y),
+            MouseScrollDelta::PixelDelta(px) => {
+                let logical = px.to_logical::<f64>(self.scale_factor.max(0.5));
+                (-logical.x as f32, -logical.y)
+            }
         };
         if self.modifiers.shift_key() && dx.abs() < 0.01 && dy.abs() > 0.01 {
             dx = dy as f32;

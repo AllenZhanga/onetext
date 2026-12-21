@@ -39,7 +39,7 @@ pub fn default_cache_dir() -> PathBuf {
 pub fn pipeline_cache_file(cache_dir: &Path, info: &wgpu::AdapterInfo) -> PathBuf {
     let backend = format!("{:?}", info.backend).to_ascii_lowercase();
     cache_dir.join(format!(
-        "pipeline_cache_v2_{backend}_{:04x}_{:04x}.bin",
+        "pipeline_cache_v3_{backend}_{:04x}_{:04x}.bin",
         info.vendor, info.device
     ))
 }

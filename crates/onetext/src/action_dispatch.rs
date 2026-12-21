@@ -397,8 +397,7 @@ impl OneTextApp {
                 if !img_zoomed {
                     self.logical_font_pt = (self.logical_font_pt + dir as f32).clamp(9.0, 42.0);
                     if let Some(ref mut shaper) = self.shaper {
-                        shaper
-                            .set_font_size((self.logical_font_pt * self.scale_factor as f32).round());
+                        shaper.set_font_size(self.logical_font_pt.round());
                     }
                 }
             }
@@ -407,8 +406,7 @@ impl OneTextApp {
                 if !img_reset {
                     self.logical_font_pt = BASE_FONT_SIZE_PT;
                     if let Some(ref mut shaper) = self.shaper {
-                        shaper
-                            .set_font_size((self.logical_font_pt * self.scale_factor as f32).round());
+                        shaper.set_font_size(self.logical_font_pt.round());
                     }
                 }
             }

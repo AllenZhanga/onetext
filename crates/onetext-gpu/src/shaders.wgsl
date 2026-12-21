@@ -1,6 +1,7 @@
 struct ScreenUniforms {
     viewport_size: vec2<f32>,
-    _pad: vec2<f32>,
+    scale_factor: f32,
+    _pad: f32,
 };
 
 @group(0) @binding(0)
@@ -74,12 +75,13 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
     let border_w = in.params.y;
     let shadow_blur = in.params.z;
 
+    let aa = 0.5 / max(screen.scale_factor, 1.0);
     let dist = sdf_rounded_box(in.local_pos, in.half_size, radius);
-    let outer_alpha = 1.0 - smoothstep(-0.5, 0.5, dist);
+    let outer_alpha = 1.0 - smoothstep(-aa, aa, dist);
 
     var color = in.bg_color;
     if border_w > 0.0 {
-        let inner_alpha = 1.0 - smoothstep(-0.5, 0.5, dist + border_w);
+        let inner_alpha = 1.0 - smoothstep(-aa, aa, dist + border_w);
         color = mix(in.border_color, in.bg_color, inner_alpha);
     }
 
@@ -192,8 +194,9 @@ fn vs_image(@builtin(vertex_index) v_idx: u32, inst: ImageIn) -> ImageOut {
 
 @fragment
 fn fs_image(in: ImageOut) -> @location(0) vec4<f32> {
+    let aa = 0.5 / max(screen.scale_factor, 1.0);
     let dist = sdf_rounded_box(in.local_pos, in.half_size, in.params.x);
-    let mask = 1.0 - smoothstep(-0.5, 0.5, dist);
+    let mask = 1.0 - smoothstep(-aa, aa, dist);
     let sample = textureSample(image_tex, image_sampler, in.uv);
     let a = sample.a * in.tint.a * in.params.y * mask;
     if a <= 0.004 {

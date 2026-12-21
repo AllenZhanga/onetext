@@ -106,6 +106,7 @@ pub struct TextShaper {
     fonts: FontSet,
     scale_ctx: ScaleContext,
     metrics: FontMetrics,
+    dpi_scale: f32,
     mono_alloc: AtlasAllocator,
     color_alloc: AtlasAllocator,
     ascii_table: [Option<CachedGlyph>; 128],
@@ -123,6 +124,7 @@ impl TextShaper {
             fonts,
             scale_ctx: ScaleContext::new(),
             metrics,
+            dpi_scale: 1.0,
             mono_alloc: AtlasAllocator::new(size2(MONO_ATLAS_DIM as i32, MONO_ATLAS_DIM as i32)),
             color_alloc: AtlasAllocator::new(size2(
                 COLOR_ATLAS_DIM as i32,
@@ -142,6 +144,23 @@ impl TextShaper {
     #[inline]
     pub fn metrics(&self) -> FontMetrics {
         self.metrics
+    }
+
+    #[inline]
+    pub fn scale_factor(&self) -> f32 {
+        self.dpi_scale
+    }
+
+    /// Updates the display DPI scale factor, clearing cached glyph atlases so text
+    /// re-rasterizes at native physical resolution while keeping all metrics logical.
+    pub fn set_scale_factor(&mut self, scale_factor: f32) {
+        let clamped = scale_factor.clamp(0.5, 4.0);
+        if (clamped - self.dpi_scale).abs() < 0.01 {
+            return;
+        }
+        self.dpi_scale = clamped;
+        self.metrics_cache.clear();
+        self.reset_atlases();
     }
 
     #[inline]
@@ -282,9 +301,12 @@ impl TextShaper {
         }
 
         let sm = self.style_metrics(style);
+        let scale = self.dpi_scale;
         let baseline_y =
-            (box_top_y + sm.ascent_px + (box_height_px - sm.ascent_px - sm.descent_px) * 0.5)
-                .round();
+            ((box_top_y + sm.ascent_px + (box_height_px - sm.ascent_px - sm.descent_px) * 0.5)
+                * scale)
+                .round()
+                / scale;
 
         // Ultra-fast ASCII direct-index path for base monospace code lines
         if text.is_ascii() && self.is_base_mono(style) {
@@ -310,7 +332,7 @@ impl TextShaper {
                 if glyph.has_ink {
                     mono_out.push(GlyphInstance {
                         pos_size: [
-                            (pen_x + glyph.offset_x).round(),
+                            ((pen_x + glyph.offset_x) * scale).round() / scale,
                             baseline_y + glyph.offset_y,
                             glyph.width,
                             glyph.height,
@@ -349,7 +371,7 @@ impl TextShaper {
             }
             let inst = GlyphInstance {
                 pos_size: [
-                    (cur_x + glyph.offset_x).round(),
+                    ((cur_x + glyph.offset_x) * scale).round() / scale,
                     baseline_y + glyph.offset_y,
                     glyph.width,
                     glyph.height,
@@ -489,7 +511,8 @@ impl TextShaper {
 
     fn rasterize_styled_char(&mut self, ch: char, style: TextStyle) -> CachedGlyph {
         let cells = UnicodeWidthChar::width(ch).unwrap_or(1).clamp(1, 2) as u8;
-        let size = style.size_tenths() as f32 / 10.0;
+        let logical_size = style.size_tenths() as f32 / 10.0;
+        let raster_size = (logical_size * self.dpi_scale).clamp(8.0, 256.0);
         let sm = self.style_metrics(style);
         let mono_adv = sm.cell_width_px * (cells as f32);
 
@@ -500,9 +523,11 @@ impl TextShaper {
                     let face = self.fonts.sans_ref();
                     let gid = face.charmap().map(' ');
                     if gid != 0 {
-                        face.glyph_metrics(&[]).scale(size).advance_width(gid)
+                        face.glyph_metrics(&[])
+                            .scale(logical_size)
+                            .advance_width(gid)
                     } else {
-                        size * 0.28
+                        logical_size * 0.28
                     }
                 }
             };
@@ -521,7 +546,7 @@ impl TextShaper {
                     FontFamily::Mono => mono_adv,
                     FontFamily::Sans => face
                         .glyph_metrics(&[])
-                        .scale(size)
+                        .scale(logical_size)
                         .advance_width(gid)
                         .max(1.0)
                         + if style.bold { 0.4 } else { 0.0 },
@@ -530,7 +555,7 @@ impl TextShaper {
                     &mut self.scale_ctx,
                     face,
                     gid,
-                    size,
+                    raster_size,
                     style.bold,
                     style.italic,
                 ) {
@@ -547,15 +572,15 @@ impl TextShaper {
                     FontFamily::Mono => mono_adv,
                     FontFamily::Sans => cjk
                         .glyph_metrics(&[])
-                        .scale(size)
+                        .scale(logical_size)
                         .advance_width(gid)
-                        .max(size * 0.9),
+                        .max(logical_size * 0.9),
                 };
                 if let Some(img) = render_swash_glyph(
                     &mut self.scale_ctx,
                     cjk,
                     gid,
-                    size,
+                    raster_size,
                     style.bold,
                     style.italic,
                 ) {
@@ -569,11 +594,11 @@ impl TextShaper {
             let gid = emoji.charmap().map(ch);
             if gid != 0
                 && let Some(img) =
-                    render_swash_glyph(&mut self.scale_ctx, emoji, gid, size, false, false)
+                    render_swash_glyph(&mut self.scale_ctx, emoji, gid, raster_size, false, false)
             {
                 let adv = match style.family {
                     FontFamily::Mono => sm.cell_width_px * 2.0,
-                    FontFamily::Sans => size * 1.15,
+                    FontFamily::Sans => logical_size * 1.15,
                 };
                 return self.pack_image(img, adv, cells.max(2));
             }
@@ -587,7 +612,7 @@ impl TextShaper {
                 &mut self.scale_ctx,
                 primary,
                 fallback_gid,
-                size,
+                raster_size,
                 style.bold,
                 style.italic,
             )
@@ -656,12 +681,13 @@ impl TextShaper {
         let u1 = (dst_x + w) as f32 / atlas_dim;
         let v1 = (dst_y + h) as f32 / atlas_dim;
 
+        let inv_scale = 1.0 / self.dpi_scale;
         CachedGlyph {
             uv_rect: [u0, v0, u1, v1],
-            offset_x: img.placement.left as f32,
-            offset_y: -(img.placement.top as f32),
-            width: w as f32,
-            height: h as f32,
+            offset_x: img.placement.left as f32 * inv_scale,
+            offset_y: -(img.placement.top as f32) * inv_scale,
+            width: w as f32 * inv_scale,
+            height: h as f32 * inv_scale,
             advance_px,
             advance_cells,
             is_color,
@@ -690,7 +716,7 @@ fn render_swash_glyph(
     ]);
     render.format(Format::Alpha);
     if bold {
-        render.embolden((size * 0.032).clamp(0.45, 1.4));
+        render.embolden((size * 0.032).clamp(0.45, 3.2));
     }
     if italic {
         render.transform(Some(Transform::skew(
@@ -699,4 +725,47 @@ fn render_swash_glyph(
         )));
     }
     render.render(&mut scaler, glyph_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextShaper;
+    use crate::font::FontSet;
+    use crate::pipeline_cache::default_cache_dir;
+
+    #[test]
+    fn hidpi_scale_preserves_logical_metrics_and_doubles_bitmap() {
+        let Ok(fonts_1x) = FontSet::load_cached(&default_cache_dir()) else {
+            return;
+        };
+        let Ok(fonts_2x) = FontSet::load_cached(&default_cache_dir()) else {
+            return;
+        };
+
+        let mut s1 = TextShaper::new(fonts_1x, 15.0);
+        let g1 = s1.resolve_base_ascii(b'A');
+        let u1 = s1
+            .pending_uploads
+            .last()
+            .expect("1x glyph upload should exist");
+
+        let mut s2 = TextShaper::new(fonts_2x, 15.0);
+        s2.set_scale_factor(2.0);
+        assert!(s2.mono_needs_clear);
+        let g2 = s2.resolve_base_ascii(b'A');
+        let u2 = s2
+            .pending_uploads
+            .last()
+            .expect("2x glyph upload should exist");
+
+        assert!((s1.metrics().font_size_px - s2.metrics().font_size_px).abs() < 0.01);
+        assert!((s1.metrics().cell_width_px - s2.metrics().cell_width_px).abs() < 0.01);
+        assert!((s1.metrics().line_height_px - s2.metrics().line_height_px).abs() < 0.01);
+        assert!((g1.advance_px - g2.advance_px).abs() < 0.01);
+
+        assert!(u2.width >= u1.width * 2 - 2 && u2.width <= u1.width * 2 + 2);
+        assert!(u2.height >= u1.height * 2 - 2 && u2.height <= u1.height * 2 + 2);
+        assert!((g2.width - g1.width).abs() <= 1.0);
+        assert!((g2.height - g1.height).abs() <= 1.0);
+    }
 }

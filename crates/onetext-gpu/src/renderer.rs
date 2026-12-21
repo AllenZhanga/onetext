@@ -146,6 +146,8 @@ pub struct GpuRenderer {
     mono_atlas_bg: wgpu::BindGroup,
     color_atlas_tex: wgpu::Texture,
     color_atlas_bg: wgpu::BindGroup,
+    mono_atlas_populated: bool,
+    color_atlas_populated: bool,
 
     textures: Vec<RegisteredTexture>,
     image_path_cache: FxHashMap<PathBuf, u32>,
@@ -164,6 +166,7 @@ pub struct GpuRenderer {
 
     target: RenderTarget,
     init_info: GpuInitInfo,
+    scale_factor: f32,
     queue: wgpu::Queue,
     device: wgpu::Device,
 }
@@ -271,6 +274,7 @@ impl GpuRenderer {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
+        let scale_factor = (window.scale_factor() as f32).clamp(0.5, 4.0);
 
         let (surface, adapter, pre_dev) = if let Some(pw) = prewarmed
             && let Ok(surf) = pw.instance.create_surface(Arc::clone(&window))
@@ -331,6 +335,7 @@ impl GpuRenderer {
             format,
             width,
             height,
+            scale_factor,
             cache_dir,
             |device| {
                 surface.configure(device, &config);
@@ -349,7 +354,7 @@ impl GpuRenderer {
         let h = height.max(1);
 
         let renderer =
-            Self::build_core(adapter, None, format, w, h, cache_dir, |device| {
+            Self::build_core(adapter, None, format, w, h, 1.0, cache_dir, |device| {
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("onetext_headless_target"),
                     size: wgpu::Extent3d {
@@ -538,12 +543,14 @@ impl GpuRenderer {
         Ok((surface, adapter))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_core<F>(
         adapter: wgpu::Adapter,
         pre_device: Option<(wgpu::Device, wgpu::Queue)>,
         target_format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+        scale_factor: f32,
         cache_dir: &Path,
         make_target: F,
     ) -> Result<Self, String>
@@ -585,7 +592,7 @@ impl GpuRenderer {
             label: Some("onetext_screen_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -858,6 +865,7 @@ impl GpuRenderer {
             queue,
             target,
             init_info,
+            scale_factor,
             pipeline_cache,
             pipeline_cache_path: cache_path,
             pipeline_cache_persisted: false,
@@ -873,6 +881,8 @@ impl GpuRenderer {
             mono_atlas_bg,
             color_atlas_tex,
             color_atlas_bg,
+            mono_atlas_populated: false,
+            color_atlas_populated: false,
             textures,
             image_path_cache: FxHashMap::default(),
             failed_image_paths: FxHashMap::default(),
@@ -899,6 +909,27 @@ impl GpuRenderer {
             RenderTarget::Windowed { config, .. } => (config.width, config.height),
             RenderTarget::Headless { width, height, .. } => (*width, *height),
         }
+    }
+
+    #[inline]
+    pub fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    pub fn set_scale_factor(&mut self, scale_factor: f32) {
+        self.scale_factor = scale_factor.clamp(0.5, 4.0);
+        let (w, h) = self.viewport_size();
+        self.update_viewport_uniform(w, h);
+    }
+
+    #[inline]
+    pub fn logical_viewport_size(&self) -> (u32, u32) {
+        let (w, h) = self.viewport_size();
+        let s = self.scale_factor.max(0.5);
+        (
+            (w as f32 / s).round().max(1.0) as u32,
+            (h as f32 / s).round().max(1.0) as u32,
+        )
     }
 
     /// Force-reconfigures the windowed swapchain surface (used on `SurfaceError::Lost | Outdated`
@@ -935,9 +966,11 @@ impl GpuRenderer {
     }
 
     fn update_viewport_uniform(&self, width: u32, height: u32) {
+        let scale = self.scale_factor.max(0.5);
         let u = ScreenUniforms {
-            viewport_size: [width as f32, height as f32],
-            _pad: [0.0, 0.0],
+            viewport_size: [width as f32 / scale, height as f32 / scale],
+            scale_factor: scale,
+            _pad: 0.0,
         };
         self.queue
             .write_buffer(&self.screen_uniform_buf, 0, bytemuck::bytes_of(&u));
@@ -1080,13 +1113,65 @@ impl GpuRenderer {
     }
 
     pub fn sync_atlas(&mut self, shaper: &mut TextShaper) {
-        shaper.mono_needs_clear = false;
-        shaper.color_needs_clear = false;
+        if shaper.mono_needs_clear {
+            if self.mono_atlas_populated {
+                let zeros = vec![0u8; (MONO_ATLAS_DIM * MONO_ATLAS_DIM) as usize];
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.mono_atlas_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &zeros,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(MONO_ATLAS_DIM),
+                        rows_per_image: Some(MONO_ATLAS_DIM),
+                    },
+                    wgpu::Extent3d {
+                        width: MONO_ATLAS_DIM,
+                        height: MONO_ATLAS_DIM,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.mono_atlas_populated = false;
+            }
+            shaper.mono_needs_clear = false;
+        }
+        if shaper.color_needs_clear {
+            if self.color_atlas_populated {
+                let zeros = vec![0u8; (COLOR_ATLAS_DIM * COLOR_ATLAS_DIM * 4) as usize];
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.color_atlas_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &zeros,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(COLOR_ATLAS_DIM * 4),
+                        rows_per_image: Some(COLOR_ATLAS_DIM),
+                    },
+                    wgpu::Extent3d {
+                        width: COLOR_ATLAS_DIM,
+                        height: COLOR_ATLAS_DIM,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.color_atlas_populated = false;
+            }
+            shaper.color_needs_clear = false;
+        }
 
         for upload in shaper.pending_uploads.drain(..) {
             let (tex, bpp) = if upload.is_color {
+                self.color_atlas_populated = true;
                 (&self.color_atlas_tex, 4u32)
             } else {
+                self.mono_atlas_populated = true;
                 (&self.mono_atlas_tex, 1u32)
             };
             self.queue.write_texture(
@@ -1256,7 +1341,9 @@ impl GpuRenderer {
             rpass.set_bind_group(0, &self.screen_bind_group, &[]);
 
             for slice in &self.scratch_layer_slices {
-                let Some((sx, sy, sw, sh)) = clamp_scissor(slice.scissor, vp_w, vp_h) else {
+                let Some((sx, sy, sw, sh)) =
+                    clamp_scissor(slice.scissor, vp_w, vp_h, self.scale_factor)
+                else {
                     continue;
                 };
                 rpass.set_scissor_rect(sx, sy, sw, sh);
@@ -1364,19 +1451,34 @@ impl GpuRenderer {
     }
 }
 
-fn clamp_scissor(scissor: Option<[u32; 4]>, vp_w: u32, vp_h: u32) -> Option<(u32, u32, u32, u32)> {
+fn clamp_scissor(
+    scissor: Option<[u32; 4]>,
+    vp_w: u32,
+    vp_h: u32,
+    scale_factor: f32,
+) -> Option<(u32, u32, u32, u32)> {
     match scissor {
         None => Some((0, 0, vp_w.max(1), vp_h.max(1))),
         Some([x, y, w, h]) => {
-            if x >= vp_w || y >= vp_h || w == 0 || h == 0 {
+            if w == 0 || h == 0 {
                 return None;
             }
-            let cw = w.min(vp_w - x);
-            let ch = h.min(vp_h - y);
+            let scale = scale_factor.max(0.5);
+            let sx = ((x as f32) * scale).floor().max(0.0) as u32;
+            let sy = ((y as f32) * scale).floor().max(0.0) as u32;
+            let ex = (((x.saturating_add(w)) as f32) * scale).ceil().max(0.0) as u32;
+            let ey = (((y.saturating_add(h)) as f32) * scale).ceil().max(0.0) as u32;
+            if sx >= vp_w || sy >= vp_h {
+                return None;
+            }
+            let clamped_ex = ex.min(vp_w);
+            let clamped_ey = ey.min(vp_h);
+            let cw = clamped_ex.saturating_sub(sx);
+            let ch = clamped_ey.saturating_sub(sy);
             if cw == 0 || ch == 0 {
                 None
             } else {
-                Some((x, y, cw, ch))
+                Some((sx, sy, cw, ch))
             }
         }
     }
@@ -1458,4 +1560,32 @@ fn create_texture_with_bg(
         ],
     });
     (tex, bg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_scissor;
+
+    #[test]
+    fn clamp_scissor_scales_logical_to_physical() {
+        assert_eq!(
+            clamp_scissor(Some([10, 20, 100, 50]), 1000, 800, 1.0),
+            Some((10, 20, 100, 50))
+        );
+        assert_eq!(
+            clamp_scissor(Some([10, 20, 100, 50]), 2000, 1600, 2.0),
+            Some((20, 40, 200, 100))
+        );
+        assert_eq!(
+            clamp_scissor(Some([11, 21, 101, 51]), 1500, 1200, 1.5),
+            Some((16, 31, 152, 77))
+        );
+        assert_eq!(
+            clamp_scissor(Some([900, 700, 300, 300]), 2000, 1600, 2.0),
+            Some((1800, 1400, 200, 200))
+        );
+        assert_eq!(clamp_scissor(Some([1000, 0, 10, 10]), 2000, 1600, 2.0), None);
+        assert_eq!(clamp_scissor(Some([0, 0, 0, 10]), 2000, 1600, 2.0), None);
+        assert_eq!(clamp_scissor(None, 2000, 1600, 2.0), Some((0, 0, 2000, 1600)));
+    }
 }

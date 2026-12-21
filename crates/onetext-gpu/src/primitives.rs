@@ -46,8 +46,9 @@ fn srgb_to_linear(c: f32) -> f32 {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub(crate) struct ScreenUniforms {
-    pub viewport_size: [f32; 2],
-    pub _pad: [f32; 2],
+    pub viewport_size: [f32; 2], // logical viewport dimensions
+    pub scale_factor: f32,       // DPI scale factor (e.g. 2.0 on Retina)
+    pub _pad: f32,
 }
 
 /// Instanced SDF rectangle primitive for `QuadPipeline` (64 bytes).
