@@ -488,6 +488,18 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                 }
                 self.note_user_activity();
             }
+            AppUserEvent::FilePicked(path) => {
+                if let Some(ref mut ws) = self.workspace {
+                    ws.modal = WorkspaceModal::None;
+                    if let Err(e) = ws.open_or_focus_file(path) {
+                        ws.status_notice = Some(e);
+                    } else {
+                        ws.status_notice = None;
+                    }
+                }
+                self.update_window_title();
+                self.note_user_activity();
+            }
             AppUserEvent::SavePathPicked { doc_id, path } => {
                 if let Some(ref mut ws) = self.workspace {
                     ws.modal = WorkspaceModal::None;
@@ -644,6 +656,18 @@ impl ApplicationHandler<AppUserEvent> for OneTextApp {
                         win.request_redraw();
                     }
                 }
+            }
+            WindowEvent::DroppedFile(path) => {
+                if let Some(ref mut ws) = self.workspace {
+                    ws.modal = WorkspaceModal::None;
+                    if path.is_dir() {
+                        let _ = ws.add_project_dir(path);
+                    } else if let Err(e) = ws.open_or_focus_file(path) {
+                        ws.status_notice = Some(e);
+                    }
+                }
+                self.update_window_title();
+                self.note_user_activity();
             }
             WindowEvent::Resized(size) => {
                 if let Some(ref mut renderer) = self.renderer {

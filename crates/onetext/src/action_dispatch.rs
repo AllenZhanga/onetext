@@ -3,11 +3,32 @@
 use onetext_workspace::SearchInputField;
 use onetext_workspace::WorkspaceModal;
 
-use crate::platform_os::{spawn_native_folder_picker, spawn_native_save_file_picker};
+use crate::platform_os::{
+    spawn_native_file_picker, spawn_native_folder_picker, spawn_native_save_file_picker,
+};
 use crate::ui_types::{AppMenuCategory, AppOverlayMenu, ContextTarget, UiAction};
 use crate::{BASE_FONT_SIZE_PT, BlockDragSession, OneTextApp};
 
 impl OneTextApp {
+    pub(crate) fn trigger_native_file_dialog(&mut self) {
+        let start_dir = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| {
+                ws.active_doc()
+                    .and_then(|d| d.file_path.as_ref().and_then(|p| p.parent().map(std::path::Path::to_path_buf)))
+                    .or_else(|| ws.file_tree.root().map(std::path::Path::to_path_buf))
+            })
+            .or_else(|| std::env::current_dir().ok());
+        let proxy = self.event_proxy.clone();
+        if let Some(ref mut ws) = self.workspace {
+            ws.modal = WorkspaceModal::None;
+            ws.status_notice = Some("正在打开系统文件选择窗口...".into());
+        }
+        spawn_native_file_picker(proxy, start_dir);
+        self.note_user_activity();
+    }
+
     pub(crate) fn trigger_native_folder_dialog(&mut self) {
         let start_dir = self
             .workspace
@@ -299,9 +320,19 @@ impl OneTextApp {
             UiAction::OpenProjectManager => {
                 ws.prompt_project_manager();
             }
+            UiAction::PickFileNative => {
+                self.trigger_native_file_dialog();
+                return;
+            }
             UiAction::PickFolderNative => {
                 self.trigger_native_folder_dialog();
                 return;
+            }
+            UiAction::ForceOpenAsText(doc_id) => {
+                if let Err(e) = ws.force_open_doc_as_text(doc_id) {
+                    ws.status_notice = Some(e);
+                }
+                self.update_window_title();
             }
             UiAction::PromptOpenFolder => ws.prompt_open_folder(),
             UiAction::BrowseIntoFolder(dir) => ws.browse_open_folder_into(dir),

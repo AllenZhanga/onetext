@@ -14,6 +14,7 @@ use winit::event_loop::EventLoopProxy;
 pub(crate) enum AppUserEvent {
     FolderPicked(PathBuf),
     FallbackInAppFolderBrowser,
+    FilePicked(PathBuf),
     SavePathPicked { doc_id: DocId, path: PathBuf },
     FallbackInAppSaveAs(DocId),
     DialogCancelled,
@@ -122,6 +123,118 @@ pub(crate) fn spawn_native_folder_picker(
 
         let _ = start_dir;
         let _ = proxy.send_event(AppUserEvent::FallbackInAppFolderBrowser);
+    });
+}
+
+pub(crate) fn spawn_native_file_picker(
+    proxy: EventLoopProxy<AppUserEvent>,
+    start_dir: Option<PathBuf>,
+) {
+    std::thread::spawn(move || {
+        use std::process::Command;
+
+        #[cfg(target_os = "linux")]
+        {
+            let dir_arg = start_dir
+                .as_ref()
+                .filter(|p| p.is_dir())
+                .map(|p| format!("{}/", p.display()));
+            let mut zenity_cmd = Command::new("zenity");
+            zenity_cmd
+                .arg("--file-selection")
+                .arg("--title=打开文件 — OneText");
+            if let Some(ref d) = dir_arg {
+                zenity_cmd.arg(format!("--filename={d}"));
+            }
+            if let Ok(output) = zenity_cmd.output() {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let p = PathBuf::from(&chosen);
+                    if !chosen.is_empty() && p.is_file() {
+                        let _ = proxy.send_event(AppUserEvent::FilePicked(p));
+                        return;
+                    }
+                }
+                let _ = proxy.send_event(AppUserEvent::DialogCancelled);
+                return;
+            }
+            let kdir = start_dir
+                .as_ref()
+                .filter(|p| p.is_dir())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".to_string());
+            if let Ok(output) = Command::new("kdialog")
+                .args(["--getopenfilename", &kdir])
+                .output()
+            {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let p = PathBuf::from(&chosen);
+                    if !chosen.is_empty() && p.is_file() {
+                        let _ = proxy.send_event(AppUserEvent::FilePicked(p));
+                        return;
+                    }
+                }
+                let _ = proxy.send_event(AppUserEvent::DialogCancelled);
+                return;
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let script = if let Some(ref d) = start_dir
+                && d.is_dir()
+            {
+                let escaped_dir = d.to_string_lossy().replace('"', "\\\"");
+                format!(
+                    "POSIX path of (choose file with prompt \"打开文件 — OneText\" default location POSIX file \"{escaped_dir}\")"
+                )
+            } else {
+                "POSIX path of (choose file with prompt \"打开文件 — OneText\")".to_string()
+            };
+            if let Ok(output) = Command::new("osascript").arg("-e").arg(script).output() {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let p = PathBuf::from(&chosen);
+                    if !chosen.is_empty() && p.is_file() {
+                        let _ = proxy.send_event(AppUserEvent::FilePicked(p));
+                        return;
+                    }
+                }
+                let _ = proxy.send_event(AppUserEvent::DialogCancelled);
+                return;
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let init_dir = start_dir
+                .as_ref()
+                .filter(|p| p.is_dir())
+                .map(|p| p.to_string_lossy().replace('\'', "''"))
+                .unwrap_or_default();
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; if ('{init_dir}' -ne '') {{ $f.InitialDirectory = '{init_dir}' }}; if ($f.ShowDialog() -eq 'OK') {{ Write-Output $f.FileName }}"
+            );
+            if let Ok(output) = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &script])
+                .output()
+            {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let p = PathBuf::from(&chosen);
+                    if !chosen.is_empty() && p.is_file() {
+                        let _ = proxy.send_event(AppUserEvent::FilePicked(p));
+                        return;
+                    }
+                }
+                let _ = proxy.send_event(AppUserEvent::DialogCancelled);
+                return;
+            }
+        }
+
+        let _ = start_dir;
+        let _ = proxy.send_event(AppUserEvent::DialogCancelled);
     });
 }
 

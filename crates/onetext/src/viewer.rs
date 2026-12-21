@@ -429,21 +429,39 @@ fn render_unsupported_file_card(
     ) - 8.0;
 
     if let Some(p) = file_path {
-        let _ = draw_pill_button(
+        rx = draw_pill_button(
             layer,
             shaper,
             theme,
-            ui_bold,
+            ui_style,
             rx,
             cy + card_h - 38.0,
             26.0,
             "复制文件路径",
-            true,
+            false,
             mouse_x,
             mouse_y,
             UiAction::CopyText(p.to_string_lossy().into_owned()),
             hit_regions,
-        );
+        ) - 8.0;
+
+        if file_size_bytes <= 16 * 1024 * 1024 {
+            let _ = draw_pill_button(
+                layer,
+                shaper,
+                theme,
+                ui_bold,
+                rx,
+                cy + card_h - 38.0,
+                26.0,
+                "强制以文本打开",
+                true,
+                mouse_x,
+                mouse_y,
+                UiAction::ForceOpenAsText(doc_id),
+                hit_regions,
+            );
+        }
     }
 }
 

@@ -235,6 +235,20 @@ fn build_app_category_items(ws: &Workspace, cat: AppMenuCategory) -> Vec<MenuIte
                 action: UiAction::NewUntitledTab,
             },
             MenuItemSpec::Command {
+                icon: Some(VectorIcon::ProjectFolder),
+                label: "打开文件...".into(),
+                shortcut: "Ctrl+O",
+                danger: false,
+                action: UiAction::PickFileNative,
+            },
+            MenuItemSpec::Command {
+                icon: Some(VectorIcon::FolderOpen),
+                label: "打开项目文件夹...".into(),
+                shortcut: "",
+                danger: false,
+                action: UiAction::PickFolderNative,
+            },
+            MenuItemSpec::Command {
                 icon: Some(VectorIcon::NewFile),
                 label: "在项目中新建文件...".into(),
                 shortcut: "Ctrl+Alt+N",

@@ -149,7 +149,9 @@ pub enum UiAction {
     OpenProjectManager,
 
     // Project & File Tree operations
+    PickFileNative,
     PickFolderNative,
+    ForceOpenAsText(DocId),
     PromptOpenFolder,
     BrowseIntoFolder(PathBuf),
     ConfirmOpenFolder(PathBuf),

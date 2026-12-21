@@ -930,7 +930,7 @@ impl OneTextApp {
                                 ws.prompt_project_manager();
                             }
                         } else {
-                            self.trigger_native_folder_dialog();
+                            self.trigger_native_file_dialog();
                             return;
                         }
                     }

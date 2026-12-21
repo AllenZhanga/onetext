@@ -26,5 +26,87 @@
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Text and Source Code Documents</string>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.text</string>
+                <string>public.plain-text</string>
+                <string>public.source-code</string>
+                <string>public.yaml</string>
+                <string>public.json</string>
+                <string>public.xml</string>
+                <string>public.shell-script</string>
+                <string>public.script</string>
+                <string>public.data</string>
+                <string>public.item</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Code, Config and Image Files</string>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>yaml</string>
+                <string>yml</string>
+                <string>md</string>
+                <string>markdown</string>
+                <string>txt</string>
+                <string>json</string>
+                <string>jsonc</string>
+                <string>toml</string>
+                <string>xml</string>
+                <string>properties</string>
+                <string>ini</string>
+                <string>cfg</string>
+                <string>conf</string>
+                <string>env</string>
+                <string>log</string>
+                <string>csv</string>
+                <string>tsv</string>
+                <string>sql</string>
+                <string>java</string>
+                <string>kt</string>
+                <string>kts</string>
+                <string>groovy</string>
+                <string>gradle</string>
+                <string>rs</string>
+                <string>py</string>
+                <string>go</string>
+                <string>js</string>
+                <string>jsx</string>
+                <string>ts</string>
+                <string>tsx</string>
+                <string>c</string>
+                <string>h</string>
+                <string>cpp</string>
+                <string>hpp</string>
+                <string>sh</string>
+                <string>bash</string>
+                <string>zsh</string>
+                <string>html</string>
+                <string>htm</string>
+                <string>css</string>
+                <string>scss</string>
+                <string>svg</string>
+                <string>png</string>
+                <string>jpg</string>
+                <string>jpeg</string>
+                <string>webp</string>
+                <string>gif</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>

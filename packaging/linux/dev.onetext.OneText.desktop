@@ -13,5 +13,5 @@ Terminal=false
 StartupNotify=true
 StartupWMClass=dev.onetext.OneText
 Categories=Development;TextEditor;Utility;Office;
-MimeType=text/markdown;text/plain;text/rust;application/json;application/toml;
+MimeType=text/markdown;text/plain;text/rust;application/json;application/toml;text/yaml;application/x-yaml;application/xml;text/xml;text/x-java;text/x-python;text/javascript;text/html;text/css;application/x-shellscript;text/csv;
 Keywords=Editor;Markdown;Code;Rust;OneText;编辑器;文档;代码;

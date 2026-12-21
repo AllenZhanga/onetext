@@ -38,8 +38,8 @@ pub use extension::{
     WorkbenchDockState,
 };
 pub use file_inspect::{
-    FileIconKind, FileOpenDisposition, MAX_DIRECT_OPEN_BYTES, classify_file_icon, format_file_size,
-    inspect_file_for_open,
+    FileIconKind, FileOpenDisposition, MAX_DIRECT_OPEN_BYTES, classify_file_icon,
+    decode_bytes_to_utf8, format_file_size, inspect_file_for_open,
 };
 pub use file_tree::{FileTree, FlatTreeEntry, ProjectRoot};
 pub use finder::{FuzzyMatch, fuzzy_match_files, fuzzy_match_multi_projects};
@@ -651,6 +651,26 @@ impl Workspace {
             self.panes[p_idx].md_mode_override = None;
         }
         self.sync_markdown_split_panes();
+    }
+
+    /// Force-reopens a currently blocked document tab as editable text (up to 16 MiB).
+    pub fn force_open_doc_as_text(&mut self, doc_id: DocId) -> Result<(), String> {
+        let Some(path) = self
+            .documents
+            .iter()
+            .find(|d| d.id == doc_id)
+            .and_then(|d| d.file_path.clone())
+        else {
+            return Err("未找到对应的文件路径".into());
+        };
+        let replacement = Document::force_open_as_text(doc_id, path.clone())
+            .map_err(|e| format!("无法以文本打开 {}: {e}", path.display()))?;
+        if let Some(slot) = self.documents.iter_mut().find(|d| d.id == doc_id) {
+            *slot = replacement;
+        }
+        self.focus_doc(doc_id);
+        self.status_notice = Some("已强制以文本模式打开文件".into());
+        Ok(())
     }
 
     /// Opens `path` from disk (or focuses its existing tab if already open!).

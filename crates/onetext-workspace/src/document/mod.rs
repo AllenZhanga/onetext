@@ -16,7 +16,7 @@ use onetext_syntax::{LanguageId, SyntaxDocument, SyntaxEdit};
 use smallvec::{SmallVec, smallvec};
 
 use crate::collab::DocCollabSession;
-use crate::file_inspect::{FileOpenDisposition, inspect_file_for_open};
+use crate::file_inspect::{FileOpenDisposition, decode_bytes_to_utf8, inspect_file_for_open};
 
 /// Multi-modal presentation state for an open tab: editable text/code, GPU image preview, binary guard, or Marketplace Plugin Detail page.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -183,6 +183,35 @@ impl Document {
         doc
     }
 
+    /// Force-opens a file as editable text (up to 16 MiB), auto-decoding BOM/legacy encodings
+    /// and replacing stray NUL bytes so users are never locked out of inspecting a file.
+    pub fn force_open_as_text(id: DocId, path: PathBuf) -> io::Result<Self> {
+        use std::io::Read;
+        const FORCE_OPEN_LIMIT: u64 = 16 * 1024 * 1024;
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("untitled")
+            .to_string();
+        let lang = LanguageId::from_path(&path);
+        let file = fs::File::open(&path)?;
+        let mut bytes = Vec::new();
+        file.take(FORCE_OPEN_LIMIT).read_to_end(&mut bytes)?;
+        let is_utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+        let (mut decoded, _enc) = decode_bytes_to_utf8(&bytes);
+        if !is_utf16 && decoded.contains('\0') {
+            decoded = decoded.replace('\0', " ");
+        }
+        Ok(Self::from_parts(
+            id,
+            Buffer::from_str(1, &decoded),
+            Some(path),
+            title,
+            lang,
+            DocumentViewKind::TextEditor,
+        ))
+    }
+
     pub fn open_file(id: DocId, path: PathBuf) -> io::Result<Self> {
         let title = path
             .file_name()
@@ -234,6 +263,28 @@ impl Document {
                         DocumentViewKind::TextEditor,
                     ));
                 }
+                let has_bom = fs::File::open(&path)
+                    .and_then(|mut f| {
+                        use std::io::Read;
+                        let mut h = [0u8; 3];
+                        let n = f.read(&mut h)?;
+                        Ok(h[..n].starts_with(&[0xEF, 0xBB, 0xBF])
+                            || h[..n].starts_with(&[0xFF, 0xFE])
+                            || h[..n].starts_with(&[0xFE, 0xFF]))
+                    })
+                    .unwrap_or(false);
+                if has_bom {
+                    let bytes = fs::read(&path)?;
+                    let (decoded, _enc) = decode_bytes_to_utf8(&bytes);
+                    return Ok(Self::from_parts(
+                        id,
+                        Buffer::from_str(1, &decoded),
+                        Some(path),
+                        title,
+                        lang,
+                        DocumentViewKind::TextEditor,
+                    ));
+                }
                 match Buffer::from_file(1, &path) {
                     Ok(buffer) => Ok(Self::from_parts(
                         id,
@@ -244,18 +295,15 @@ impl Document {
                         DocumentViewKind::TextEditor,
                     )),
                     Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        let bytes = fs::read(&path)?;
+                        let (decoded, _enc) = decode_bytes_to_utf8(&bytes);
                         Ok(Self::from_parts(
                             id,
-                            Buffer::new(1),
+                            Buffer::from_str(1, &decoded),
                             Some(path),
                             title,
-                            LanguageId::PlainText,
-                            DocumentViewKind::UnsupportedFile {
-                                kind_label: "非 UTF-8 编码或二进制文件".into(),
-                                reason: "文件后段包含非 UTF-8 字节序列，已安全拦截直接编辑".into(),
-                                file_size_bytes: size,
-                            },
+                            lang,
+                            DocumentViewKind::TextEditor,
                         ))
                     }
                     Err(e) => Err(e),

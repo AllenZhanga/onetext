@@ -116,7 +116,13 @@ impl LanguageId {
                 .to_ascii_lowercase();
             match name.as_str() {
                 "cargo.lock" => Self::Toml,
-                "dockerfile" | "makefile" => Self::Shell,
+                "dockerfile" | "makefile" | "cmakelists.txt" | "jenkinsfile" | "vagrantfile" => {
+                    Self::Shell
+                }
+                ".env" | ".gitignore" | ".gitattributes" | ".editorconfig" | ".npmrc"
+                | ".yarnrc" => Self::Yaml,
+                "pom.xml" | "settings.xml" => Self::Html,
+                n if n.starts_with(".env.") => Self::Yaml,
                 _ => Self::PlainText,
             }
         })
@@ -132,21 +138,23 @@ impl LanguageId {
         match clean.as_str() {
             "rs" | "rust" => Some(Self::Rust),
             "md" | "markdown" | "mdx" => Some(Self::Markdown),
-            "json" | "jsonc" | "jsonl" => Some(Self::Json),
+            "json" | "jsonc" | "jsonl" | "json5" | "hjson" | "arb" => Some(Self::Json),
             "toml" => Some(Self::Toml),
             "py" | "python" => Some(Self::Python),
-            "js" | "javascript" | "jsx" | "mjs" => Some(Self::JavaScript),
+            "js" | "javascript" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
             "ts" | "typescript" | "tsx" => Some(Self::TypeScript),
             "go" | "golang" => Some(Self::Go),
             "c" | "h" => Some(Self::C),
             "cc" | "cpp" | "cxx" | "hpp" => Some(Self::Cpp),
-            "sh" | "bash" | "zsh" | "shell" | "dockerfile" | "makefile" => Some(Self::Shell),
+            "sh" | "bash" | "zsh" | "fish" | "shell" | "ps1" | "bat" | "cmd" | "cmake" | "mk"
+            | "dockerfile" | "makefile" => Some(Self::Shell),
             "sql" => Some(Self::Sql),
-            "yml" | "yaml" => Some(Self::Yaml),
+            "yml" | "yaml" | "properties" | "ini" | "cfg" | "conf" | "env" => Some(Self::Yaml),
             "mermaid" | "mmd" => Some(Self::Mermaid),
-            "html" | "htm" | "xml" | "svg" => Some(Self::Html),
+            "html" | "htm" | "xml" | "pom" | "plist" | "xhtml" | "jsp" | "svg" => Some(Self::Html),
             "css" | "scss" | "less" => Some(Self::Css),
-            "java" | "kt" | "kotlin" | "cs" | "csharp" | "swift" | "dart" => Some(Self::Java),
+            "java" | "kt" | "kts" | "kotlin" | "groovy" | "gradle" | "scala" | "cs" | "csharp"
+            | "swift" | "dart" => Some(Self::Java),
             "diff" | "patch" => Some(Self::Diff),
             "tex" | "latex" | "math" => Some(Self::Latex),
             _ => None,

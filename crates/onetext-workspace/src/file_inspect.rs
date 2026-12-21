@@ -42,10 +42,26 @@ pub fn classify_file_icon(path: &Path) -> FileIconKind {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
+    let lower_name = file_name.to_ascii_lowercase();
     if matches!(
         file_name,
-        "Cargo.lock" | "Dockerfile" | "Makefile" | ".gitignore" | ".editorconfig"
-    ) {
+        "Cargo.lock"
+            | "Dockerfile"
+            | "Makefile"
+            | "CMakeLists.txt"
+            | "Jenkinsfile"
+            | "Vagrantfile"
+            | "Brewfile"
+            | ".gitignore"
+            | ".gitattributes"
+            | ".editorconfig"
+            | ".npmrc"
+            | ".yarnrc"
+            | ".env"
+            | "pom.xml"
+            | "settings.xml"
+    ) || lower_name.starts_with(".env.")
+    {
         return FileIconKind::Config;
     }
 
@@ -59,12 +75,17 @@ pub fn classify_file_icon(path: &Path) -> FileIconKind {
         "md" | "markdown" | "mdx" => FileIconKind::Markdown,
         "rs" => FileIconKind::Rust,
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" => FileIconKind::Image,
-        "svg" | "toml" | "json" | "jsonc" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "env"
-        | "lock" | "plist" | "xml" => FileIconKind::Config,
+        "svg" | "toml" | "json" | "jsonc" | "json5" | "hjson" | "yaml" | "yml" | "ini" | "cfg"
+        | "conf" | "env" | "properties" | "lock" | "plist" | "xml" | "xhtml" | "jsp" | "ftl"
+        | "hcl" | "tf" | "tfvars" | "nix" | "graphql" | "gql" | "proto" | "cmake" | "mk"
+        | "gradle" | "csv" | "tsv" | "log" | "arb" => FileIconKind::Config,
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "c" | "h" | "cpp" | "hpp"
-        | "cc" | "java" | "kt" | "swift" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "sql"
-        | "css" | "scss" | "html" | "htm" | "vue" | "svelte" | "wgsl" | "glsl" | "lua" | "rb"
-        | "php" | "zig" => FileIconKind::Code,
+        | "cc" | "java" | "kt" | "kts" | "groovy" | "scala" | "dart" | "cs" | "fs" | "swift"
+        | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" | "sql" | "css" | "scss"
+        | "less" | "html" | "htm" | "vue" | "svelte" | "wgsl" | "glsl" | "lua" | "rb" | "php"
+        | "zig" | "ex" | "exs" | "erl" | "hs" | "ml" | "r" | "m" | "mm" | "v" | "sv" | "vhdl" => {
+            FileIconKind::Code
+        }
         "exe" | "dll" | "so" | "dylib" | "rlib" | "rmeta" | "o" | "obj" | "a" | "lib" | "bin"
         | "wasm" | "pyc" | "class" | "jar" | "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz"
         | "zst" | "7z" | "rar" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx"
@@ -91,6 +112,47 @@ pub fn format_file_size(bytes: u64) -> String {
     } else {
         format!("{:.2} GB", b / GB)
     }
+}
+
+/// Decodes raw text file bytes into UTF-8 with automatic encoding detection:
+/// UTF-8 BOM, UTF-16 LE/BE BOM, strict UTF-8, GB18030/GBK/GB2312, Big5, Shift-JIS,
+/// lossy UTF-8 (when mostly valid UTF-8), and Windows-1252 fallback.
+pub fn decode_bytes_to_utf8(bytes: &[u8]) -> (String, &'static str) {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF])
+        && let Ok(s) = std::str::from_utf8(rest)
+    {
+        return (s.to_string(), "UTF-8 BOM");
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (cow, _, _) = encoding_rs::UTF_16LE.decode(rest);
+        return (cow.into_owned(), "UTF-16 LE");
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (cow, _, _) = encoding_rs::UTF_16BE.decode(rest);
+        return (cow.into_owned(), "UTF-16 BE");
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return (s.to_string(), "UTF-8");
+    }
+    let (gb_cow, _, gb_err) = encoding_rs::GB18030.decode(bytes);
+    if !gb_err {
+        return (gb_cow.into_owned(), "GB18030");
+    }
+    let (b5_cow, _, b5_err) = encoding_rs::BIG5.decode(bytes);
+    if !b5_err {
+        return (b5_cow.into_owned(), "Big5");
+    }
+    let (sj_cow, _, sj_err) = encoding_rs::SHIFT_JIS.decode(bytes);
+    if !sj_err {
+        return (sj_cow.into_owned(), "Shift-JIS");
+    }
+    let lossy = String::from_utf8_lossy(bytes);
+    let repl_count = lossy.chars().take(1024).filter(|&c| c == '\u{FFFD}').count();
+    if repl_count <= 4 {
+        return (lossy.into_owned(), "UTF-8 (lossy)");
+    }
+    let (w_cow, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
+    (w_cow.into_owned(), "Windows-1252")
 }
 
 /// Inspects a disk path before opening to route images to the GPU Image Viewer
@@ -157,6 +219,14 @@ pub fn inspect_file_for_open(path: &Path) -> io::Result<FileOpenDisposition> {
     let n = f.read(&mut buf)?;
     let head = &buf[..n];
 
+    // UTF-16 LE/BE and UTF-8 BOM are valid text encodings (UTF-16 naturally contains NUL bytes)
+    if head.starts_with(&[0xFF, 0xFE])
+        || head.starts_with(&[0xFE, 0xFF])
+        || head.starts_with(&[0xEF, 0xBB, 0xBF])
+    {
+        return Ok(FileOpenDisposition::EditableText);
+    }
+
     if let Some(magic_kind) = detect_binary_magic(head) {
         return Ok(FileOpenDisposition::UnsupportedNotice {
             kind_label: magic_kind.to_string(),
@@ -173,17 +243,8 @@ pub fn inspect_file_for_open(path: &Path) -> io::Result<FileOpenDisposition> {
         });
     }
 
-    // Validate UTF-8 on the 8 KiB prefix (ignoring an incomplete multi-byte char cut right at byte 8192)
-    if let Err(err) = std::str::from_utf8(head)
-        && err.error_len().is_some()
-    {
-        return Ok(FileOpenDisposition::UnsupportedNotice {
-            kind_label: "非 UTF-8 编码或二进制文件".into(),
-            reason: "检测到非 UTF-8 字节序列，不支持直接作为 UTF-8 文本打开".into(),
-            file_size_bytes: size,
-        });
-    }
-
+    // Non-UTF-8 text files (GB18030/GBK/Big5/Shift-JIS/Windows-1252) are transparently decoded
+    // by `Document::open_file` via `decode_bytes_to_utf8` instead of being blocked here.
     Ok(FileOpenDisposition::EditableText)
 }
 
@@ -246,4 +307,77 @@ fn detect_binary_magic(head: &[u8]) -> Option<&'static str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_and_decodes_multilingual_yaml_and_rejects_binaries() {
+        let tmp = std::env::temp_dir().join(format!("onetext_inspect_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. UTF-8 YAML
+        let p_utf8 = tmp.join("app.yaml");
+        fs::write(&p_utf8, "server:\n  port: 8080 # 服务端口\n").unwrap();
+        assert_eq!(inspect_file_for_open(&p_utf8).unwrap(), FileOpenDisposition::EditableText);
+        assert_eq!(classify_file_icon(&p_utf8), FileIconKind::Config);
+
+        // 2. UTF-8 BOM YAML
+        let p_bom = tmp.join("bom.yml");
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice("name: 测试\n".as_bytes());
+        fs::write(&p_bom, &bom_bytes).unwrap();
+        assert_eq!(inspect_file_for_open(&p_bom).unwrap(), FileOpenDisposition::EditableText);
+        let (decoded, enc) = decode_bytes_to_utf8(&bom_bytes);
+        assert_eq!(enc, "UTF-8 BOM");
+        assert_eq!(decoded, "name: 测试\n");
+
+        // 3. GB18030/GBK YAML (Chinese comments)
+        let p_gbk = tmp.join("gbk.yaml");
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode("title: 中文配置\nport: 9000\n");
+        fs::write(&p_gbk, &*gbk_bytes).unwrap();
+        assert_eq!(inspect_file_for_open(&p_gbk).unwrap(), FileOpenDisposition::EditableText);
+        let (decoded, enc) = decode_bytes_to_utf8(&gbk_bytes);
+        assert_eq!(enc, "GB18030");
+        assert_eq!(decoded, "title: 中文配置\nport: 9000\n");
+
+        // 4. UTF-16 LE BOM YAML (contains NUL bytes!)
+        let p_u16 = tmp.join("utf16.yaml");
+        let mut u16_bytes = vec![0xFF, 0xFE];
+        for unit in "key: 配置\n".encode_utf16() {
+            u16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&p_u16, &u16_bytes).unwrap();
+        assert_eq!(inspect_file_for_open(&p_u16).unwrap(), FileOpenDisposition::EditableText);
+        let (decoded, enc) = decode_bytes_to_utf8(&u16_bytes);
+        assert_eq!(enc, "UTF-16 LE");
+        assert_eq!(decoded, "key: 配置\n");
+
+        // 5. Real binary files remain blocked by default
+        let p_elf = tmp.join("prog");
+        fs::write(&p_elf, b"\x7FELF\x02\x01\x01\x00\x00\x00").unwrap();
+        assert!(matches!(
+            inspect_file_for_open(&p_elf).unwrap(),
+            FileOpenDisposition::UnsupportedNotice { .. }
+        ));
+
+        let p_zip = tmp.join("archive.dat");
+        fs::write(&p_zip, b"PK\x03\x04\x14\x00\x00\x00").unwrap();
+        assert!(matches!(
+            inspect_file_for_open(&p_zip).unwrap(),
+            FileOpenDisposition::UnsupportedNotice { .. }
+        ));
+
+        let p_nul = tmp.join("raw.dat");
+        fs::write(&p_nul, b"abc\x00def").unwrap();
+        assert!(matches!(
+            inspect_file_for_open(&p_nul).unwrap(),
+            FileOpenDisposition::UnsupportedNotice { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
