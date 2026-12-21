@@ -1,12 +1,12 @@
 use etagere::{Allocation, AtlasAllocator, size2};
 use rustc_hash::FxHashMap;
-use swash::FontRef;
+use swash::{FontRef, NormalizedCoord};
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Format, Transform};
 use unicode_width::UnicodeWidthChar;
 
-use crate::font::{FontFamily, FontMetrics, FontSet};
+use crate::font::{FontFamily, FontMetrics, FontSet, compute_variation_coords};
 use crate::primitives::{GlyphInstance, Rgba};
 
 pub const MONO_ATLAS_DIM: u32 = 2048;
@@ -520,10 +520,12 @@ impl TextShaper {
             let space_adv = match style.family {
                 FontFamily::Mono => sm.cell_width_px,
                 FontFamily::Sans => {
-                    let face = self.fonts.sans_ref();
+                    let (face, is_real_bold) = self.fonts.sans_for_weight(style.bold);
+                    let (coords, len, _) =
+                        compute_variation_coords(face, style.bold && !is_real_bold, logical_size);
                     let gid = face.charmap().map(' ');
                     if gid != 0 {
-                        face.glyph_metrics(&[])
+                        face.glyph_metrics(&coords[..len])
                             .scale(logical_size)
                             .advance_width(gid)
                     } else {
@@ -534,55 +536,65 @@ impl TextShaper {
             return CachedGlyph::empty(space_adv, 1);
         }
 
-        // 1. Primary face (`Mono` or `Sans`)
+        // 1. Primary face (`Mono` or `Sans`) with real bold companion or variable `wght` axis
         {
-            let face = match style.family {
-                FontFamily::Mono => self.fonts.primary_ref(),
-                FontFamily::Sans => self.fonts.sans_ref(),
+            let (face, is_real_bold) = match style.family {
+                FontFamily::Mono => self.fonts.primary_for_weight(style.bold),
+                FontFamily::Sans => self.fonts.sans_for_weight(style.bold),
             };
             let gid = face.charmap().map(ch);
             if gid != 0 {
+                let (coords, len, has_var_wght) =
+                    compute_variation_coords(face, style.bold && !is_real_bold, logical_size);
+                let synthetic_bold = style.bold && !is_real_bold && !has_var_wght;
                 let adv = match style.family {
                     FontFamily::Mono => mono_adv,
                     FontFamily::Sans => face
-                        .glyph_metrics(&[])
+                        .glyph_metrics(&coords[..len])
                         .scale(logical_size)
                         .advance_width(gid)
                         .max(1.0)
-                        + if style.bold { 0.4 } else { 0.0 },
+                        + if synthetic_bold { 0.35 } else { 0.0 },
                 };
                 if let Some(img) = render_swash_glyph(
                     &mut self.scale_ctx,
                     face,
                     gid,
                     raster_size,
-                    style.bold,
+                    &coords[..len],
+                    synthetic_bold,
                     style.italic,
+                    self.dpi_scale,
                 ) {
                     return self.pack_image(img, adv, cells);
                 }
             }
         }
 
-        // 2. Lazy-loaded CJK fallback
-        if let Some(cjk) = self.fonts.cjk_ref() {
+        // 2. Lazy-loaded CJK fallback with real bold companion (e.g. PingFang SC Semibold) or variable `wght`
+        if let Some((cjk, is_real_bold)) = self.fonts.cjk_for_weight(style.bold) {
             let gid = cjk.charmap().map(ch);
             if gid != 0 {
+                let (coords, len, has_var_wght) =
+                    compute_variation_coords(cjk, style.bold && !is_real_bold, logical_size);
+                let synthetic_bold = style.bold && !is_real_bold && !has_var_wght;
                 let adv = match style.family {
                     FontFamily::Mono => mono_adv,
                     FontFamily::Sans => cjk
-                        .glyph_metrics(&[])
+                        .glyph_metrics(&coords[..len])
                         .scale(logical_size)
                         .advance_width(gid)
-                        .max(logical_size * 0.9),
+                        .max(logical_size * 0.5),
                 };
                 if let Some(img) = render_swash_glyph(
                     &mut self.scale_ctx,
                     cjk,
                     gid,
                     raster_size,
-                    style.bold,
+                    &coords[..len],
+                    synthetic_bold,
                     style.italic,
+                    self.dpi_scale,
                 ) {
                     return self.pack_image(img, adv, cells);
                 }
@@ -593,8 +605,16 @@ impl TextShaper {
         if let Some(emoji) = self.fonts.emoji_ref() {
             let gid = emoji.charmap().map(ch);
             if gid != 0
-                && let Some(img) =
-                    render_swash_glyph(&mut self.scale_ctx, emoji, gid, raster_size, false, false)
+                && let Some(img) = render_swash_glyph(
+                    &mut self.scale_ctx,
+                    emoji,
+                    gid,
+                    raster_size,
+                    &[],
+                    false,
+                    false,
+                    self.dpi_scale,
+                )
             {
                 let adv = match style.family {
                     FontFamily::Mono => sm.cell_width_px * 2.0,
@@ -605,19 +625,24 @@ impl TextShaper {
         }
 
         // 4. Fallback '?'
-        let primary = self.fonts.primary_ref();
+        let (primary, is_real_bold) = self.fonts.primary_for_weight(style.bold);
         let fallback_gid = primary.charmap().map('?');
-        if fallback_gid != 0
-            && let Some(img) = render_swash_glyph(
+        if fallback_gid != 0 {
+            let (coords, len, has_var_wght) =
+                compute_variation_coords(primary, style.bold && !is_real_bold, logical_size);
+            let synthetic_bold = style.bold && !is_real_bold && !has_var_wght;
+            if let Some(img) = render_swash_glyph(
                 &mut self.scale_ctx,
                 primary,
                 fallback_gid,
                 raster_size,
-                style.bold,
+                &coords[..len],
+                synthetic_bold,
                 style.italic,
-            )
-        {
-            return self.pack_image(img, mono_adv, cells);
+                self.dpi_scale,
+            ) {
+                return self.pack_image(img, mono_adv, cells);
+            }
         }
 
         CachedGlyph::empty(mono_adv, cells)
@@ -696,27 +721,31 @@ impl TextShaper {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_swash_glyph(
     ctx: &mut ScaleContext,
     font: FontRef<'_>,
     glyph_id: u16,
     size: f32,
-    bold: bool,
+    coords: &[NormalizedCoord],
+    synthetic_bold: bool,
     italic: bool,
+    dpi_scale: f32,
 ) -> Option<swash::scale::image::Image> {
-    let mut scaler = ctx
-        .builder(font)
-        .size(size)
-        .hint(!italic)
-        .build();
+    let use_hinting = !italic && !cfg!(target_os = "macos") && dpi_scale < 1.5;
+    let mut builder = ctx.builder(font).size(size).hint(use_hinting);
+    if !coords.is_empty() {
+        builder = builder.normalized_coords(coords);
+    }
+    let mut scaler = builder.build();
     let mut render = Render::new(&[
         Source::ColorOutline(0),
         Source::ColorBitmap(StrikeWith::BestFit),
         Source::Outline,
     ]);
     render.format(Format::Alpha);
-    if bold {
-        render.embolden((size * 0.032).clamp(0.45, 3.2));
+    if synthetic_bold {
+        render.embolden((size * 0.018).clamp(0.25, 1.15));
     }
     if italic {
         render.transform(Some(Transform::skew(
